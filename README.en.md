@@ -1,13 +1,13 @@
-# DSH Agent Relay
+# DSH Conch
 
 [简体中文](README.md) | English
 
-Connect DSH with local Claude Code, Codex, and Antigravity (`agy`) sessions: let your agents keep working on your machine while you track progress, send follow-up instructions, receive proactive notifications from other DSH clients, or hand off tasks directly across agents.
+The big fish blows the conch 🐚 — Claude Code, Codex, and Antigravity surface to answer. Messages echo, progress bubbles up, and tasks hand off one wave after another.
 
 1. **Follow external sessions:** Tell DSH in natural language which session to watch, what matters, and how often to check. Receive updates when relevant changes happen and stay quiet otherwise.
 2. **Send messages back to external sessions:** Add follow-up requirements directly in DSH and forward them to a specific Claude Code, Codex, or Antigravity session.
 3. **Receive proactive notifications:** Ask an external agent to notify DSH when a run finishes or hits a blocker—either to its default DSH session or to a specific named session—with unread indicators in the DSH sidebar.
-4. **Cross-agent handoff (optional):** Install `claude-notify`, `codex-notify`, or `agy-notify` so agents can message each other directly or start new tasks in a confirmed directory (Codex and Antigravity prefer creating desktop-visible sessions and fall back to CLI background runs when offline), with viewing guidance and read-only progress checks.
+4. **Cross-agent relay (optional):** Install `claude-notify`, `codex-notify`, or `agy-notify` so agents can message each other directly or start new tasks in a confirmed directory (Codex and Antigravity prefer creating desktop-visible sessions and fall back to CLI background runs when offline), with viewing guidance and read-only progress checks.
 5. **Compose freely with DSH tools:** Combine Relay updates with tools already configured in DSH—such as team IM, SMS alerts, internal logs/database checks, ticket creation, or forwarding to another agent.
 6. **TeamRelay mode (experimental):** Use the dedicated `TeamRelay` session preset and settings page so DSH plans, dispatches subtasks by task type, and synthesizes the final response.
 

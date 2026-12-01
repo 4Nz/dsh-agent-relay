@@ -74,10 +74,10 @@ rtk npm run release:prepare
 
 ```bash
 rtk proxy shasum -a 256 -c SHA256SUMS
-rtk proxy dsh plugin --profile web add --save-exact /绝对路径/dsh-agent-relay-<版本>.tgz
+rtk proxy dsh plugin --profile web add --save-exact /绝对路径/4nz-dsh-conch-<版本>.tgz
 ```
 
-通过宿主插件管理启用 bundle，并确认 profile 的 `dsh.profile.bundles` 包含 `dsh-agent-relay`。如果手动配置，只添加一次 bundle 名称，不将插件的 insert 段复制到用户 patch。必要覆盖写为 `- id: agent-relay`，避免重复 entry。退出并重启目标 DSH，刷新浏览器，核对日志版本、看板、设置入口和 push 监听日志。
+通过宿主插件管理启用 bundle，并确认 profile 的 `dsh.profile.bundles` 包含 `@4nz/dsh-conch`。如果手动配置，只添加一次 bundle 名称，不将插件的 insert 段复制到用户 patch。必要覆盖写为 `- id: agent-relay`，避免重复 entry。退出并重启目标 DSH，刷新浏览器，核对日志版本、看板、设置入口和 push 监听日志。
 
 命令依据本机 DSH `dsh plugin` 转发 pnpm 的接口；上述完整安装/启用/重启流程仍需在目标宿主验收。Desktop 应使用其安装自带的插件管理入口，npm 安装的 CLI 不能直接管理保留的 desktop profile。不要安装到当前运行的业务 profile 来做交付测试。
 
@@ -86,8 +86,8 @@ rtk proxy dsh plugin --profile web add --save-exact /绝对路径/dsh-agent-rela
 使用 Node.js 24 或更新的受支持版本。Windows PowerShell 中校验下载包并安装到专用测试 profile（路径含空格时保留引号）：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 ".\dsh-agent-relay-<版本>.tgz"
-dsh plugin --profile web add --save-exact "C:\Downloads\dsh-agent-relay-<版本>.tgz"
+Get-FileHash -Algorithm SHA256 ".\4nz-dsh-conch-<版本>.tgz"
+dsh plugin --profile web add --save-exact "C:\Downloads\4nz-dsh-conch-<版本>.tgz"
 ```
 
 将哈希与 SHA256SUMS 对照；启用、重启及 Desktop 限制与上文相同。安装预编译 tgz 不需要 Git Bash、Python、编译工具链或 RTK。源码开发与发布仍需安装 devDependencies；没有 RTK 时直接运行 `npm ci --cache ./.npm-cache` 和 `npm run release:prepare`。构建直接以 Node 启动本地工具入口，发布检查沿用 npm 提供的 CLI，避免 Windows `.cmd` 启动差异。
@@ -95,7 +95,7 @@ dsh plugin --profile web add --save-exact "C:\Downloads\dsh-agent-relay-<版本>
 Windows 安装 Skill 的示例（在 profile 根目录执行）：
 
 ```powershell
-node node_modules/dsh-agent-relay/scripts/install-skills.mjs "C:\Projects\我的项目" --scope dsh
+node node_modules/@4nz/dsh-conch/scripts/install-skills.mjs "C:\Projects\我的项目" --scope dsh
 ```
 
 Windows Skill 目录使用 junction，不要求管理员或开发者模式；其他平台保留目录符号链接。更新只处理安装记录对应的自有链接，Windows 替换失败会尝试恢复旧链接。数据目录和凭证依赖 Windows 用户目录继承的文件权限保护；POSIX 的 0600/0700 不等价于 Windows 权限设置，应避免放在共享可读写目录。
@@ -156,8 +156,8 @@ Claude/Codex 用户目录内已复制安装的旧 Skill 不会被自动删除，
 在 profile 根目录执行安装包内脚本，例如：
 
 ```bash
-rtk proxy node node_modules/dsh-agent-relay/scripts/install-skills.mjs /绝对路径/DSH工作项目 --scope dsh
-rtk proxy node node_modules/dsh-agent-relay/scripts/install-skills.mjs /绝对路径/外部Agent项目 --scope external
+rtk proxy node node_modules/@4nz/dsh-conch/scripts/install-skills.mjs /绝对路径/DSH工作项目 --scope dsh
+rtk proxy node node_modules/@4nz/dsh-conch/scripts/install-skills.mjs /绝对路径/外部Agent项目 --scope external
 ```
 
 目标为项目 `.agents/skills`。省略 scope 保持旧用法，同时安装两份 Skill；只在 Agent 确实扫描该目录时生效。脚本不会修改 Claude/Codex 的全局配置。
@@ -165,8 +165,8 @@ rtk proxy node node_modules/dsh-agent-relay/scripts/install-skills.mjs /绝对�
 检查与更新：
 
 ```bash
-rtk proxy node node_modules/dsh-agent-relay/scripts/install-skills.mjs /绝对路径/项目 --scope dsh --check
-rtk proxy node node_modules/dsh-agent-relay/scripts/install-skills.mjs /绝对路径/项目 --scope dsh --update
+rtk proxy node node_modules/@4nz/dsh-conch/scripts/install-skills.mjs /绝对路径/项目 --scope dsh --check
+rtk proxy node node_modules/@4nz/dsh-conch/scripts/install-skills.mjs /绝对路径/项目 --scope dsh --update
 ```
 
 `--check` 不写文件；缺失、来源不同或指向旧包时非零退出。安装记录位于 `.agents/skills/.dsh-agent-relay.json`，按 Skill 保存版本和链接目标。`--update` 只替换记录匹配且未被用户改动的符号链接，支持旧包移除后的断链；同名目录或用户改过的链接一律保留并报错。安装后让宿主重新扫描 Skill。
@@ -186,6 +186,8 @@ Claude Code 升级后若自检提示“当前版本 Claude 不支持 channel”�
 「卸载 channel」删除上述配置并保留通知 Skill。停用插件前建议先卸载，否则 `claude` 函数仍会带 channel 参数启动，channel server 会因连不上 Relay 而静默重试。
 
 ## 升级、备份与回滚（T1）
+
+> **更名升级（0.2.0 起）**：插件已由 `dsh-agent-relay` 更名为 `@4nz/dsh-conch`。升级前先移除旧 bundle 与旧包依赖（profile 的 `dsh.profile.bundles` 与 `dependencies` 里的 `dsh-agent-relay`），只启用 `@4nz/dsh-conch`；否则两个包同时启用会因 `insert.id` 相同（`agent-relay`、`preset-team-relay`）产生重复入口。
 
 1. 记录旧安装包版本、profile 配置与锁文件，保留旧 tgz。维护期间暂停外部 push 调用。
 2. 完全退出使用该数据目录的 DSH 实例。确认退出后，备份整个 `$DSH_HOME/agent-relay` 目录以及该 DSH home 的定时任务和会话持久化数据、profile 配置与锁文件；备份目录设置仅本人可访问。DSH_HOME 默认是 `~/.dsh`，应使用启动实例的实际值。

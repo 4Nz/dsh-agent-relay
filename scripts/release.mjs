@@ -18,7 +18,7 @@ const showcaseFiles = [
   "team-relay",
 ].map((name) => `docs/images/showcase/${name}.png`);
 export function validatePackage(pkg, files, tag) {
-  if (pkg.name !== "dsh-agent-relay" || !/^\d+\.\d+\.\d+(?:-[\da-zA-Z.-]+)?$/.test(pkg.version)) throw new Error("包名或版本不合法");
+  if (pkg.name !== "@4nz/dsh-conch" || !/^\d+\.\d+\.\d+(?:-[\da-zA-Z.-]+)?$/.test(pkg.version)) throw new Error("包名或版本不合法");
   if (tag && tag !== `v${pkg.version}`) throw new Error("发布标签与 package.json 版本不一致");
   const flatten = (value) => typeof value === "string" ? [value] : Object.values(value).flatMap(flatten);
   const required = ["package.json", "lib/index.js", "lib/client.js", "scripts/install-skills.mjs", "skills/dsh-agent-relay/SKILL.md", "skills/dsh-notify/SKILL.md", "README.md", "CHANGELOG.md", guide,

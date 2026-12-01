@@ -1,13 +1,13 @@
-# DSH Agent Relay
+# DSH Conch
 
 简体中文 | [English](README.en.md)
 
-把 DSH 和本机的 Claude Code、Codex、Antigravity（简称 `agy`）连在一起：让 Agent 在电脑上继续干活，你在其他 DSH 客户端随时看进度、收结果、补要求，也能让不同 Agent 之间直接接力配合。
+大肥鱼吹响海螺 🐚，Claude Code、Codex、Antigravity 应声浮出水面——消息是回声，进度是吐泡，任务接力一浪推一浪。
 
 1. **盯进度（订阅外部会话）**：在 DSH 里直接说想盯哪个会话、关心什么进展、多久看一眼，有新情况再汇报，没变化不打扰。
 2. **补要求（向外部会话发消息）**：想到新要求不用切回原窗口，直接在 DSH 对话里发给对应的 Claude、Codex 或 agy 会话。
 3. **收通知（外部主动发回 DSH）**：提前跟 Agent 说好“跑完或卡住了通知 DSH”，支持默认路由，也能指定发到某个 DSH 会话，到了会在侧栏标未读。
-4. **互相交接（跨 Agent 直接接力）**：按需装上 `claude-notify`、`codex-notify`、`agy-notify`，Claude、Codex、agy 之间可以直接互相发消息；没现成会话时确认真实目录即可新建任务（Codex 与 agy 优先桌面端可见新建，离线自动回退 CLI 后台新建），并统一返回查看指引、支持只读查进度。
+4. **互相接力（跨 Agent）**：按需装上 `claude-notify`、`codex-notify`、`agy-notify`，Claude、Codex、agy 之间可以直接互相发消息；没现成会话时确认真实目录即可新建任务（Codex 与 agy 优先桌面端可见新建，离线自动回退 CLI 后台新建），并统一返回查看指引、支持只读查进度。
 5. **自由拼流程（结合 DSH 自身能力）**：DSH 收到消息或排查完内部信息后，可以按你的要求顺手发办公软件 / 短信提醒、走内部排查和提单，或者再把结果转给另一个 Agent 接着处理。
 6. **TeamRelay 调度模式（实验）**：提供独立的 `TeamRelay` 会话模式和分工设置页，由 DSH 当总协调人，按任务类型自动把子任务派给合适的 Agent 执行并统一汇总。
 

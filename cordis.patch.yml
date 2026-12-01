@@ -1,6 +1,6 @@
 - insert:
     - id: agent-relay
-      name: 'dsh-agent-relay'
+      name: '@4nz/dsh-conch'
     - id: preset-team-relay
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -10,7 +10,7 @@
         order: 5
         plugins:
           - id: team-relay-mode
-            name: 'dsh-agent-relay/team-mode'
+            name: '@4nz/dsh-conch/team-mode'
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:

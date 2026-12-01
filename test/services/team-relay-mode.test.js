@@ -10,7 +10,7 @@ test('安装包声明可选择的原生 TeamRelay 模式及独立入口', () => 
  const patch=readFileSync('cordis.patch.yml','utf8');
  assert.match(patch,/id: preset-team-relay/);
  assert.match(patch,/name: ['"]?TeamRelay/);
- assert.match(patch,/dsh-agent-relay\/team-mode/);
+ assert.match(patch,/dsh-conch\/team-mode/);
  const pkg=JSON.parse(readFileSync('package.json','utf8'));
  assert.equal(pkg.exports['./team-mode'].import,'./lib/team-mode.js');
 });

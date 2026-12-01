@@ -118,7 +118,7 @@ export function AgentRelayIcon({
   return h(
     "span",
     {
-      "data-dsh-plugin": "dsh-agent-relay",
+      "data-dsh-plugin": "@4nz/dsh-conch",
       "data-dsh-part": "sidebar-icon",
       "aria-label": "任务跟踪",
       title: "任务跟踪",

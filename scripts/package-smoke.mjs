@@ -20,7 +20,7 @@ let registration;
 runInNewContext(await readFile(join(root, "lib/client.js"), "utf8"), {
   window: { __ModuleLoader__: { load(entry) { registration = entry; } } },
 });
-assert.equal(registration.id, "dsh-agent-relay");
+assert.equal(registration.id, "@4nz/dsh-conch");
 assert.equal(typeof registration.factory, "function");
 const { openRelayStore } = await load("lib/storage/index.js");
 const dataDir = await mkdtemp(join(tmpdir(), "relay-package-db-"));
