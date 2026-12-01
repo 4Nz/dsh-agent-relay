@@ -43,3 +43,6 @@ coverage/
 
 # 本机浏览器验收临时产物
 /.playwright-cli/
+
+# vision router 本机临时产物
+/.dsh-vision-router/
