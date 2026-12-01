@@ -187,6 +187,8 @@ Claude Code 升级后若自检提示“当前版本 Claude 不支持 channel”�
 
 ## 升级、备份与回滚（T1）
 
+> **更名升级（0.2.0 起）**：插件已由 `dsh-agent-relay` 更名为 `@4nz/dsh-conch`。升级前先移除旧 bundle 与旧包依赖（profile 的 `dsh.profile.bundles` 与 `dependencies` 里的 `dsh-agent-relay`），只启用 `@4nz/dsh-conch`；否则两个包同时启用会因 `insert.id` 相同（`agent-relay`、`preset-team-relay`）产生重复入口。
+
 1. 记录旧安装包版本、profile 配置与锁文件，保留旧 tgz。维护期间暂停外部 push 调用。
 2. 完全退出使用该数据目录的 DSH 实例。确认退出后，备份整个 `$DSH_HOME/agent-relay` 目录以及该 DSH home 的定时任务和会话持久化数据、profile 配置与锁文件；备份目录设置仅本人可访问。DSH_HOME 默认是 `~/.dsh`，应使用启动实例的实际值。
 3. 不在运行期间只复制主 sqlite 文件。离线备份应包含业务库、可能残留的 WAL/SHM、凭证摘要和 conversations 目录；恢复时同样保持宿主停止。运行锁库无需作为业务备份恢复。
