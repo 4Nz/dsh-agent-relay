@@ -1,5 +1,11 @@
 # 变更记录
 
+## 0.3.0 - 2026-12-01
+
+- **插件更名为 `@4nz/dsh-conch`**：包名、cordis 模块名、发版校验、client 注册 id 同步更名（原 `dsh-agent-relay`），移除 `private` 以准备公开发布。
+- **品牌焕新**：README 中英标题与开场描述改为「大肥鱼吹响海螺」意象，替换插件 Logo 与发版工作流标题。
+- **升级注意**：升级前先移除旧 bundle（`dsh-agent-relay`）与旧包依赖，只启用 `@4nz/dsh-conch`，否则 `insert.id` 相同会产生重复入口。
+
 ## 0.2.0 - 2026-11-27
 
 - **升级与回滚前提（破坏性结构升级）**：本版本包含 SQLite v7 / v9 / v10 / v11 迁移，旧版插件无法直接读取升级后的数据库。升级前请按 [发布与升级说明](docs/operations/T0-T1-T3-T7-plugin-release.md) 停止宿主并离线备份 `$DSH_HOME/agent-relay` 与宿主状态；回滚须配套恢复同一时点备份。

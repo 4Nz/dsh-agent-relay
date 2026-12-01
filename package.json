@@ -1,6 +1,6 @@
 {
   "name": "@4nz/dsh-conch",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Blow the conch and connect DSH with local Claude Code, Codex, and Antigravity sessions — track progress, relay messages, and hand off tasks across agents.",
   "keywords": [
     "deepseek",
