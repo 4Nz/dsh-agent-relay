@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.3.1 - 2026-12-01
+
+- npm 包名与 DSH bundle 更名为 `@nz_in_dva/dsh-conch`。从 `dsh-agent-relay` 或 `@4nz/dsh-conch` 升级时，先停用并移除旧 bundle 及依赖，再安装新包。
+- GitHub Release 保留市场使用的固定下载地址 `releases/latest/download/4nz-dsh-conch.tgz`。
+
 ## 0.3.0 - 2026-12-01
 
 - **插件更名为 `@4nz/dsh-conch`**：包名、cordis 模块名、发版校验、client 注册 id 同步更名（原 `dsh-agent-relay`），移除 `private` 以准备公开发布。

@@ -837,7 +837,7 @@ export function AgentRelayPanel({ rpc, openSession }: PanelProps) {
     "div",
     {
       className: "ar",
-      "data-dsh-plugin": "@4nz/dsh-conch",
+      "data-dsh-plugin": "@nz_in_dva/dsh-conch",
       "data-dsh-part": "panel",
     },
     h("style", null, panelCss),
