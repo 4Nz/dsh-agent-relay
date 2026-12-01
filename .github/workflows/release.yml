@@ -27,6 +27,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: >-
-          cp dist/*/*.tgz dist/dsh-agent-relay.tgz &&
-          gh release create "$RELEASE_TAG" dist/*/*.tgz dist/dsh-agent-relay.tgz dist/*/SHA256SUMS dist/*/release.json
-          --verify-tag --draft --latest=false --title "Agent Relay $RELEASE_TAG" --notes-file CHANGELOG.md
+          cp dist/*/*.tgz dist/4nz-dsh-conch.tgz &&
+          gh release create "$RELEASE_TAG" dist/*/*.tgz dist/4nz-dsh-conch.tgz dist/*/SHA256SUMS dist/*/release.json
+          --verify-tag --draft --latest=false --title "DSH Conch $RELEASE_TAG" --notes-file CHANGELOG.md
