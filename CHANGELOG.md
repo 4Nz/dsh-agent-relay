@@ -1,5 +1,9 @@
 # 变更记录
 
+## 0.3.2 - 2026-12-02
+
+- GitHub 仓库更名为 `4Nz/dsh-conch`，同步 npm 仓库地址、主页、问题反馈入口和 README 图片链接。
+
 ## 0.3.1 - 2026-12-01
 
 - npm 包名与 DSH bundle 更名为 `@nz_in_dva/dsh-conch`。从 `dsh-agent-relay` 或 `@4nz/dsh-conch` 升级时，先停用并移除旧 bundle 及依赖，再安装新包。
