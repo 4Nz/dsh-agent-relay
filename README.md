@@ -1,5 +1,7 @@
 # DSH Conch
 
+<img src="https://raw.githubusercontent.com/4Nz/dsh-agent-relay/main/assets/icon.png" alt="大肥鱼吹海螺" width="144" height="144">
+
 简体中文 | [English](README.en.md)
 
 大肥鱼吹响海螺 🐚，Claude Code、Codex、Antigravity 应声浮出水面——消息是回声，进度是吐泡，任务接力一浪推一浪。
