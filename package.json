@@ -1,6 +1,6 @@
 {
   "name": "@nz_in_dva/dsh-conch",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Blow the conch and connect DSH with local Claude Code, Codex, and Antigravity sessions — track progress, relay messages, and hand off tasks across agents.",
   "keywords": [
     "deepseek",
@@ -16,11 +16,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/4Nz/dsh-agent-relay.git"
+    "url": "git+https://github.com/4Nz/dsh-conch.git"
   },
-  "homepage": "https://github.com/4Nz/dsh-agent-relay#readme",
+  "homepage": "https://github.com/4Nz/dsh-conch#readme",
   "bugs": {
-    "url": "https://github.com/4Nz/dsh-agent-relay/issues"
+    "url": "https://github.com/4Nz/dsh-conch/issues"
   },
   "license": "Apache-2.0",
   "files": [
