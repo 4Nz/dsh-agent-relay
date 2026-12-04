@@ -986,40 +986,69 @@ test("后续加固：desktop 模式后台记录可回收、Codex 超时不漏连
   assert.equal(conns.length, 2, "后续请求应继续复用健康新连接 conn2");
   await codex.dispose();
 
-  // 3. Codex delivery="auto" starter：到期先 thread/read 核对状态，仍在 active 时不杀进程，转 idle 后安全释放
-  let starterClosed = false;
-  let threadStatus = "active";
-  let readCalls = 0;
+  // 3. Codex delivery="auto" starter：使用真实 connectCodexVisibleStarter 校验 thread/read 白名单放行、
+  // 单次超时不误杀 active 首轮，转 idle 后安全释放
   const workDir = mkdtempSync(join(tmpdir(), "relay-followup-starter-"));
   t.after(() => rmSync(workDir, { recursive: true, force: true }));
+  const starterScript = join(workDir, "fake-starter.mjs");
+  const flagFile = join(workDir, "status.txt");
+  writeFileSync(flagFile, "active");
+  writeFileSync(
+    starterScript,
+    `import readline from 'node:readline';
+import { readFileSync } from 'node:fs';
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+let reads = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'starter-e2e' } });
+  if (m.method === 'initialized') return;
+  if (m.method === 'thread/start') return send({ id: m.id, result: { thread: { id: ${JSON.stringify(SESSION_B)}, status: { type: 'idle' } } } });
+  if (m.method === 'turn/start') return send({ id: m.id, result: { turn: { id: 'turn-long' } } });
+  if (m.method === 'thread/name/set') return send({ id: m.id, result: { ok: true } });
+  if (m.method === 'thread/read') {
+    reads++;
+    // 第 1 次故意超时以验证单次探活超时不误杀 active 子进程，后续按状态文件返回。
+    if (reads === 1) return;
+    const status = readFileSync(${JSON.stringify(flagFile)}, 'utf8').trim();
+    return send({ id: m.id, result: { thread: { id: m.params.threadId, status: { type: status } } } });
+  }
+});
+rl.on('close', () => process.exit(0));
+`,
+  );
+  const { connectCodexVisibleStarter } = await import("../../lib/adapters/codex/stdio.js");
+  let starterClosed = false;
+  let realStarterClosedPromise = null;
   const codexStarter = createCodexAdapter({
     bindings: store.codexSessions,
-    starterMaxLifetimeMs: 35,
-    connectVisibleStarter: async (hooks) => ({
-      transport: "stdio",
-      async request(method) {
-        if (method === "thread/start") return { thread: { id: SESSION_B, status: { type: "idle" } } };
-        if (method === "turn/start") return { turn: { id: "turn-long" } };
-        if (method === "thread/read") {
-          readCalls++;
-          return { thread: { id: SESSION_B, status: { type: threadStatus } } };
-        }
-        return {};
-      },
-      close() {
-        starterClosed = true;
-        hooks?.onClose?.();
-      },
-    }),
+    starterMaxLifetimeMs: 40,
+    connectVisibleStarter: async (hooks) => {
+      const client = await connectCodexVisibleStarter({
+        cliPath: process.execPath,
+        cliArgs: [starterScript],
+        timeoutMs: 60,
+        onNotification: hooks?.onNotification,
+        onClose: () => {
+          starterClosed = true;
+          hooks?.onClose?.();
+        },
+      });
+      realStarterClosedPromise = client.closed;
+      return client;
+    },
   });
   const started = await codexStarter.startVisibleSession({ cwd: workDir, content: "长耗时首轮任务", delivery: "auto" });
   assert.equal(started.status, "started");
-  await new Promise((r) => setTimeout(r, 80));
-  assert.ok(readCalls >= 1, "到期应通过 thread/read 核对轮次状态");
-  assert.equal(starterClosed, false, "首轮仍为 active 时不得强行终止启动器");
-  threadStatus = "idle";
-  await new Promise((r) => setTimeout(r, 80));
+  // 等待经历第 1 次 thread/read 超时以及至少 1 次 active 复查
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(starterClosed, false, "真实 starter 在首轮超时/active 期间不得被白名单或探活超时提前终止");
+  writeFileSync(flagFile, "idle");
+  await new Promise((r) => setTimeout(r, 180));
   assert.equal(starterClosed, true, "核对到轮次变为 idle 后应立即释放启动器");
+  await realStarterClosedPromise;
+  await codexStarter.dispose();
 
   // 4. deleteSubscription 将 delivering/unknown 批次收敛为 unknown_attention
   const route = store.bridge.ensure("claude", SESSION_A, "dsh-1");

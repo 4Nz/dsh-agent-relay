@@ -618,8 +618,13 @@ export function createCodexAdapter(
                   scheduleStarterCheck();
                   return;
                 }
-              } catch {
-                // 探活失败时按兜底释放启动器。
+              } catch (error) {
+                if (error instanceof CodexTransportError && error.connectionAlive) {
+                  // 单次状态探活超时但子进程仍存活，顺延复查而不误杀正在执行的首轮任务。
+                  scheduleStarterCheck();
+                  return;
+                }
+                // 进程已断开或协议异常时按兜底释放启动器。
               }
               releaseStarter();
             })();
