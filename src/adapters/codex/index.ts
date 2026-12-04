@@ -36,6 +36,8 @@ export interface CodexAdapterOptions extends CodexReaderOptions {
   ) => Promise<CodexClient & { closed?: Promise<void> }>;
   bindings?: CodexBindings;
   bootstrapTimeoutMs?: number;
+  // delivery="auto" 桌面新建的短生命周期 starter 最长存活时间，防止丢失完成事件长期占用 active writer 锁。
+  starterMaxLifetimeMs?: number;
 }
 
 const BOOTSTRAP_PROMPT = "会话初始化确认：请仅回复 OK，不要调用任何工具。";
@@ -368,8 +370,16 @@ export function createCodexAdapter(
       let titleApplied = false;
       let closingStarter = false;
       const completedTurns = new Set<string>();
+      const starterMaxLifetimeMs = options.starterMaxLifetimeMs ?? 30 * 60_000;
+      let starterLifetimeTimer: ReturnType<typeof setTimeout> | undefined;
       let resolveBootstrap: (() => void) | undefined;
       let starter: (CodexClient & { closed?: Promise<void> }) | undefined;
+      function clearStarterTimer() {
+        if (starterLifetimeTimer) {
+          clearTimeout(starterLifetimeTimer);
+          starterLifetimeTimer = undefined;
+        }
+      }
       async function applyTitleOnce(client: CodexClient, tid: string) {
         if (!sessionTitle || titleApplied) return;
         try {
@@ -380,6 +390,7 @@ export function createCodexAdapter(
         }
       }
       function releaseStarter() {
+        clearStarterTimer();
         if (closingStarter || !starter) return;
         closingStarter = true;
         const current = starter;
@@ -429,6 +440,7 @@ export function createCodexAdapter(
             }
           },
           onClose: () => {
+            clearStarterTimer();
             if (starter) activeStarters.delete(starter);
             resolveBootstrap?.();
           },
@@ -541,7 +553,11 @@ export function createCodexAdapter(
             title: sessionTitle,
           };
         } catch (error) {
-          if (error instanceof CodexTransportError) writeConnection = undefined;
+          if (error instanceof CodexTransportError && !error.connectionAlive) {
+            const broken = writeConnection;
+            writeConnection = undefined;
+            void broken?.then((c) => c.close()).catch(() => {});
+          }
           const rejected =
             error instanceof CodexRpcError &&
             [-32600, -32601, -32602, -32001].includes(error.code);
@@ -568,7 +584,12 @@ export function createCodexAdapter(
         if (!turnId.trim()) bad();
         targetTurnId = turnId;
         await applyTitleOnce(starter, id);
-        if (completedTurns.has(turnId)) releaseStarter();
+        if (completedTurns.has(turnId)) {
+          releaseStarter();
+        } else if (starterMaxLifetimeMs > 0) {
+          starterLifetimeTimer = setTimeout(() => releaseStarter(), starterMaxLifetimeMs);
+          starterLifetimeTimer.unref?.();
+        }
         return {
           status: "started",
           session_id: id,
@@ -578,6 +599,7 @@ export function createCodexAdapter(
           title: sessionTitle,
         };
       } catch (error) {
+        clearStarterTimer();
         starter.close();
         activeStarters.delete(starter);
         const rejected =
@@ -636,7 +658,11 @@ export function createCodexAdapter(
         if (!queueId.trim()) bad();
         return { status: "sent", external_ref: queueId };
       } catch (error) {
-        if (error instanceof CodexTransportError) writeConnection = undefined;
+        if (error instanceof CodexTransportError && !error.connectionAlive) {
+          const broken = writeConnection;
+          writeConnection = undefined;
+          void broken?.then((c) => c.close()).catch(() => {});
+        }
         // 请求已经发出却缺少可靠回执（包括畸形响应），不能当作未发送。
         const rejected =
           error instanceof CodexRpcError &&
