@@ -473,3 +473,12 @@ test("长轮询客户端断开（AbortSignal 触发）时立即摘除等待者�
   assert.deepEqual(await pending, []);
   assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
 });
+
+test("原登记从未按精确 PID 观测且轮询已正常结束时，新打开同一会话的无 channel PID 仍被拒绝", async (t) => {
+  const { channel, state } = fixture(t, [{ pid: 10, sessionId: S1, status: "idle" }]);
+  // 空队列下完成一次正常轮询：listAgents 尚未被调用（last_session_id 仍为 null），且轮询结束后 waiters 为空
+  assert.deepEqual(await channel.poll({ pid: 10, session_id: S1, version: null }, 20), []);
+  // 原终端退出，新 PID 11 未启用 channel 打开同一会话 S1
+  state.agents = [{ pid: 11, sessionId: S1, status: "idle" }];
+  assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
+});

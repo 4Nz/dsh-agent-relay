@@ -250,6 +250,11 @@ export function createClaudeChannelService({
       if (agent.pid !== null && entry.last_session_id !== null) continue;
       if (entry.last_session_id !== null && entry.last_session_id !== agent.sessionId) continue;
       if (agent.pid !== null && entry.fallback_pid !== null && entry.fallback_pid !== agent.pid) continue;
+      // 兜底匹配必须存在活跃长轮询，或此前已与同一 agent.pid 建立兜底绑定；
+      // 从未观测且轮询已结束的旧登记不得兜底匹配给新打开同一会话的其它 PID。
+      const activeOrSameFallback =
+        entry.waiters.length > 0 || (agent.pid !== null && entry.fallback_pid === agent.pid);
+      if (!activeOrSameFallback) continue;
       const pidInUseElsewhere = allAgents.some(
         (other) => other.pid === entry.pid && (agent.pid !== null || other.sessionId !== agent.sessionId),
       );
