@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import type {
   SessionInfo,
   Snapshot,
 } from "../types.js";
+import type { ListClaudeAgents } from "../../services/claude-channel.js";
 import { createRunner, type ClaudeRunner, type RunResult } from "./runner.js";
 import {
   findPrompt,
@@ -25,6 +27,8 @@ export interface ClaudeAdapterOptions {
   // 会话记录目录，默认 $CLAUDE_CONFIG_DIR/projects 或 ~/.claude/projects。
   projectsDir?: string;
   runner?: ClaudeRunner;
+  // 可选共享进程查询函数（带并发合并与短缓存），减少同一轮发送中的重复 `claude agents --json`。
+  listAgents?: ListClaudeAgents;
   statusTimeoutMs?: number;
   // 等待转发消息写入会话记录的最长时间，超时记为 unknown。
   acceptTimeoutMs?: number;
@@ -46,15 +50,100 @@ interface Runtime {
 const SESSION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function defaultProjectsDir() {
+  return join(
+    process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"),
+    "projects",
+  );
+}
+
+// 按会话 ID 在各项目目录下查找，不按 cwd 拼路径。
+async function findSessionFile(
+  projectsDir: string,
+  sessionId: string,
+): Promise<string | null> {
+  let dirs: string[];
+  try {
+    dirs = await readdir(projectsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new AdapterError(
+      "unavailable",
+      `无法读取会话目录：${message(error)}`,
+    );
+  }
+  for (const dir of dirs) {
+    const file = join(projectsDir, dir, `${sessionId}.jsonl`);
+    if (await exists(file)) return file;
+  }
+  return null;
+}
+
+// 轻量只读监听 Claude 会话 JSONL 变更，用于队列等待时在回合写入后尽快唤醒 channel 调度。
+// 使用非阻塞 persistent: false 与防抖，找不到文件或底层 watch 异常时静默退回定时轮询。
+export function createClaudeSessionWatcher({
+  projectsDir = defaultProjectsDir(),
+  debounceMs = 150,
+}: {
+  projectsDir?: string;
+  debounceMs?: number;
+} = {}) {
+  return (sessionId: string, onChange: () => void): (() => void) => {
+    if (!SESSION_ID.test(sessionId)) return () => {};
+    let closed = false;
+    let watcher: FSWatcher | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const stop = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {
+          // 忽略关闭时的平台瞬态异常。
+        }
+        watcher = null;
+      }
+    };
+    void (async () => {
+      const file = await findSessionFile(projectsDir, sessionId).catch(() => null);
+      if (closed || !file) return;
+      try {
+        watcher = watch(file, { persistent: false }, () => {
+          if (closed) return;
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = null;
+            if (!closed) onChange();
+          }, debounceMs);
+          timer.unref?.();
+        });
+        watcher.on("error", () => {
+          if (watcher) {
+            try {
+              watcher.close();
+            } catch {
+              // 忽略。
+            }
+            watcher = null;
+          }
+        });
+      } catch {
+        // watch 不可用时由 channel 自适应轮询兜底。
+      }
+    })();
+    return stop;
+  };
+}
+
 export function createClaudeAdapter(
   options: ClaudeAdapterOptions = {},
 ): AgentAdapter {
-  const projectsDir =
-    options.projectsDir ??
-    join(
-      process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"),
-      "projects",
-    );
+  const projectsDir = options.projectsDir ?? defaultProjectsDir();
   const run = options.runner ?? createRunner();
   const statusTimeoutMs = options.statusTimeoutMs ?? 15_000;
   const acceptTimeoutMs = options.acceptTimeoutMs ?? 120_000;
@@ -63,24 +152,7 @@ export function createClaudeAdapter(
   // 同一会话的发送串行执行。
   const sending = new Map<string, Promise<unknown>>();
 
-  // 按会话 ID 在各项目目录下查找，不按 cwd 拼路径。
-  async function findFile(sessionId: string): Promise<string | null> {
-    let dirs: string[];
-    try {
-      dirs = await readdir(projectsDir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw new AdapterError(
-        "unavailable",
-        `无法读取会话目录：${message(error)}`,
-      );
-    }
-    for (const dir of dirs) {
-      const file = join(projectsDir, dir, `${sessionId}.jsonl`);
-      if (await exists(file)) return file;
-    }
-    return null;
-  }
+  const findFile = (sessionId: string) => findSessionFile(projectsDir, sessionId);
   async function readTranscript(file: string): Promise<Transcript> {
     try {
       return await new TranscriptReader(file).scan();
@@ -94,25 +166,37 @@ export function createClaudeAdapter(
   }
   // `claude agents --json` 只列出有进程持有的会话；不在列表中表示无进程持有。
   async function runtimes(): Promise<Map<string, Runtime> | string> {
-    let result: RunResult;
-    try {
-      result = await run(["agents", "--json"], { timeoutMs: statusTimeoutMs });
-    } catch (error) {
-      return `无法执行 claude：${message(error)}`;
+    let list: { sessionId: string; status: string | null }[];
+    if (options.listAgents) {
+      const agents = await options.listAgents();
+      if (typeof agents === "string") return agents;
+      list = agents;
+    } else {
+      let result: RunResult;
+      try {
+        result = await run(["agents", "--json"], { timeoutMs: statusTimeoutMs });
+      } catch (error) {
+        return `无法执行 claude：${message(error)}`;
+      }
+      if (result.timedOut) return "claude agents 超时";
+      if (result.code !== 0)
+        return `claude agents 退出码 ${result.code}：${result.stderr.trim().slice(0, 200)}`;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(result.stdout);
+      } catch {
+        return "claude agents 输出无法解析";
+      }
+      if (!Array.isArray(parsed)) return "claude agents 输出格式未知";
+      list = parsed
+        .filter((item) => typeof item?.sessionId === "string")
+        .map((item) => ({
+          sessionId: item.sessionId as string,
+          status: typeof item.status === "string" ? item.status : null,
+        }));
     }
-    if (result.timedOut) return "claude agents 超时";
-    if (result.code !== 0)
-      return `claude agents 退出码 ${result.code}：${result.stderr.trim().slice(0, 200)}`;
-    let list: unknown;
-    try {
-      list = JSON.parse(result.stdout);
-    } catch {
-      return "claude agents 输出无法解析";
-    }
-    if (!Array.isArray(list)) return "claude agents 输出格式未知";
     const map = new Map<string, Runtime>();
     for (const item of list) {
-      if (typeof item?.sessionId !== "string") continue;
       // 后台会话的 state（如 blocked）含义未验证，按未知处理。
       const runtime: RuntimeStatus =
         item.status === "busy"
@@ -134,7 +218,14 @@ export function createClaudeAdapter(
   async function send(sessionId: string, text: string, visibleOnly = false): Promise<SendResult> {
     const file = await findFile(sessionId);
     if (!file) return { status: "rejected", reason: "会话不存在" };
-    // 发送前扫描一次，取得文件身份与读至的字节偏移；之后轮询只读新增字节。
+    const state = await runtimeOf(sessionId);
+    // 被终端持有（忙碌或空闲）：不用 --resume 注入，也不必预先全量扫描历史记录，直接交给 channel 排队。
+    if (!state.error && state.held && options.channel)
+      return options.channel.accept(sessionId);
+    const refusal = refuse(state);
+    if (refusal) return { status: "rejected", reason: refusal };
+    if (visibleOnly) return { status: "rejected", reason: "目标 Claude 未在终端中运行，请打开原会话并启用 channel；不使用后台 resume" };
+    // 仅后台 --resume 路径需要发送前扫描，取得文件身份与读至的字节偏移；之后轮询只读新增字节。
     const reader = new TranscriptReader(file);
     let before: Transcript;
     try {
@@ -145,13 +236,6 @@ export function createClaudeAdapter(
         `无法读取会话记录：${message(error)}`,
       );
     }
-    const state = await runtimeOf(sessionId);
-    // 被终端持有（忙碌或空闲）：不用 --resume 注入，交给 channel 等空闲后推送。
-    if (!state.error && state.held && options.channel)
-      return options.channel.accept(sessionId);
-    const refusal = refuse(state);
-    if (refusal) return { status: "rejected", reason: refusal };
-    if (visibleOnly) return { status: "rejected", reason: "目标 Claude 未在终端中运行，请打开原会话并启用 channel；不使用后台 resume" };
     const child = run(
       [
         "-p",

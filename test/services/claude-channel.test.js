@@ -156,3 +156,197 @@ test("HTTP 接口校验凭证与输入，返回消息与 ack 结果", async (t) 
   assert.equal(acked.status, 200);
   assert.equal((await call(CHANNEL_ACK_PATH, { msg_id: "missing" })).status, 404);
 });
+
+test("无排队消息时 poll 与 tick 不空转调用 listAgents", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-empty-"));
+  const store = openRelayStore({ dataDir });
+  let listCalls = 0;
+  const channel = createClaudeChannelService({
+    store,
+    listAgents: async () => {
+      listCalls++;
+      return [{ pid: 10, sessionId: S1, status: "idle" }];
+    },
+  });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  assert.deepEqual(await channel.poll({ pid: 10, session_id: S1, version: "0.3.2" }, 30), []);
+  await channel.tick();
+  assert.equal(listCalls, 0);
+});
+
+test("ack 时会话仍忙，回落 idle 后由 ack 跟进检查迅速推出下一条", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-ack-followup-"));
+  const store = openRelayStore({ dataDir });
+  const state = { agents: [{ pid: 10, sessionId: S1, status: "idle" }] };
+  const freshCalls = [];
+  const channel = createClaudeChannelService({
+    store,
+    listAgents: async (options) => {
+      freshCalls.push(Boolean(options?.fresh));
+      return state.agents;
+    },
+    ackFollowUpDelaysMs: [30, 80],
+  });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const t0 = Date.now();
+  store.messages.create({ id: "m1", agent: "claude", external_session_id: S1, content: "第一条", created_at: t0, status: "queued" });
+  store.messages.create({ id: "m2", agent: "claude", external_session_id: S1, content: "第二条", created_at: t0 + 1, status: "queued" });
+  assert.deepEqual((await channel.poll({ pid: 10, session_id: S1, version: null }, 500)).map((m) => m.msg_id), ["m1"]);
+
+  // 模拟 Claude 正在工具回合调用 ack：此时进程仍为 busy，ack 立刻触发的 tick 推不出去。
+  state.agents = [{ pid: 10, sessionId: S1, status: "busy" }];
+  const waiting = channel.poll({ pid: 10, session_id: S1, version: null }, 500);
+  assert.equal(channel.ack({ msg_id: "m1", summary: "已完成" }).ok, true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(store.messages.get("m2").status, "queued");
+
+  // 随后 Claude 输出结束语变为 idle，不靠 5s 定时器，由跟进检查迅速送出第二条。
+  state.agents = [{ pid: 10, sessionId: S1, status: "idle" }];
+  const second = await waiting;
+  assert.deepEqual(second.map((m) => m.msg_id), ["m2"]);
+  assert.ok(freshCalls.includes(true));
+});
+
+test("watchSession 在存在队列时挂载，文件变更立即唤醒推送并在清空后释放", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-watch-"));
+  const store = openRelayStore({ dataDir });
+  const state = { agents: [{ pid: 10, sessionId: S1, status: "busy" }] };
+  const watched = new Map();
+  let closedCount = 0;
+  const channel = createClaudeChannelService({
+    store,
+    listAgents: async () => state.agents,
+    watchSession: (sessionId, onChange) => {
+      watched.set(sessionId, onChange);
+      return () => {
+        watched.delete(sessionId);
+        closedCount++;
+      };
+    },
+  });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  store.messages.create({ id: "w1", agent: "claude", external_session_id: S1, content: "等空闲", created_at: Date.now(), status: "queued" });
+  const pending = channel.poll({ pid: 10, session_id: S1, version: null }, 1000);
+  await tick();
+  assert.equal(watched.has(S1), true);
+  assert.equal(store.messages.get("w1").status, "queued");
+
+  state.agents = [{ pid: 10, sessionId: S1, status: "idle" }];
+  watched.get(S1)();
+  const pushed = await pending;
+  assert.deepEqual(pushed.map((m) => m.msg_id), ["w1"]);
+  await tick();
+  assert.equal(watched.size, 0);
+  assert.equal(closedCount, 1);
+});
+
+test("队头未调 ack 但只读记录已显示本轮结束且会话空闲时，解除后续阻塞且不伪造 acked_at", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-unblock-"));
+  const store = openRelayStore({ dataDir });
+  const clock = { now: 1_000_000 };
+  let progressStatus = "observed";
+  const channel = createClaudeChannelService({
+    store,
+    listAgents: async () => [{ pid: 10, sessionId: S1, status: "idle" }],
+    inspectMessage: async () => ({ status: progressStatus, reply: "已处理" }),
+    now: () => clock.now,
+    idleInspectGraceMs: 2_000,
+    inspectCooldownMs: 3_000,
+  });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  store.messages.create({ id: "a", agent: "claude", external_session_id: S1, content: "第一条", created_at: clock.now, status: "queued" });
+  store.messages.create({ id: "b", agent: "claude", external_session_id: S1, content: "第二条", created_at: clock.now + 1, status: "queued" });
+  assert.deepEqual((await channel.poll({ pid: 10, session_id: S1, version: null }, 500)).map((m) => m.msg_id), ["a"]);
+
+  // 宽限期内且仅 observed 时仍阻塞 b。
+  clock.now += 1_000;
+  assert.deepEqual(await channel.poll({ pid: 10, session_id: S1, version: null }, 30), []);
+  assert.equal(store.messages.get("b").status, "queued");
+
+  // 超过宽限期且 transcript 显示 completed + 会话 idle：立刻放行 b，同时保留 a 的 acked_at=null。
+  clock.now += 5_000;
+  progressStatus = "completed";
+  const pushed = await channel.poll({ pid: 10, session_id: S1, version: null }, 500);
+  assert.deepEqual(pushed.map((m) => m.msg_id), ["b"]);
+  assert.equal(store.messages.get("a").status, "sent");
+  assert.equal(store.messages.get("a").acked_at, null);
+  // 迟到 ack 仍可正常补记。
+  assert.equal(channel.ack({ msg_id: "a", summary: "补确认" }).ok, true);
+  assert.equal(store.messages.get("a").ack_summary, "补确认");
+});
+
+test("推送后会话持续空闲且长期未写入记录，提前转 unknown 解除 30 分钟队头阻塞", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-unreceived-"));
+  const store = openRelayStore({ dataDir });
+  const clock = { now: 1_000_000 };
+  const channel = createClaudeChannelService({
+    store,
+    listAgents: async () => [{ pid: 10, sessionId: S1, status: "idle" }],
+    inspectMessage: async () => ({ status: "not_observed", reply: null }),
+    now: () => clock.now,
+    ackTimeoutMs: 30 * 60_000,
+    idleInspectGraceMs: 2_000,
+    unreceivedTimeoutMs: 60_000,
+  });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  store.messages.create({ id: "lost", agent: "claude", external_session_id: S1, content: "丢弃消息", created_at: clock.now, status: "queued" });
+  store.messages.create({ id: "next", agent: "claude", external_session_id: S1, content: "后续消息", created_at: clock.now + 1, status: "queued" });
+  assert.deepEqual((await channel.poll({ pid: 10, session_id: S1, version: null }, 500)).map((m) => m.msg_id), ["lost"]);
+
+  clock.now += 30_000;
+  assert.deepEqual(await channel.poll({ pid: 10, session_id: S1, version: null }, 30), []);
+  assert.equal(store.messages.get("lost").status, "sent");
+  assert.equal(store.messages.get("next").status, "queued");
+
+  clock.now += 35_000;
+  const pushed = await channel.poll({ pid: 10, session_id: S1, version: null }, 500);
+  assert.deepEqual(pushed.map((m) => m.msg_id), ["next"]);
+  assert.equal(store.messages.get("lost").status, "unknown");
+  assert.match(store.messages.get("lost").error, /未启用 channel/);
+});
+
+test("start 在队列等待忙转闲期间使用自适应快轮询", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-fastpoll-"));
+  const store = openRelayStore({ dataDir });
+  const state = { agents: [{ pid: 10, sessionId: S1, status: "busy" }] };
+  const channel = createClaudeChannelService({
+    store,
+    listAgents: async () => state.agents,
+    fastPollIntervalMs: 50,
+  });
+  const stop = channel.start(5_000);
+  t.after(() => {
+    stop();
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  store.messages.create({ id: "fast1", agent: "claude", external_session_id: S1, content: "快轮询", created_at: Date.now(), status: "queued" });
+  const waiting = channel.poll({ pid: 10, session_id: S1, version: null }, 1000);
+  await new Promise((r) => setTimeout(r, 30));
+  state.agents = [{ pid: 10, sessionId: S1, status: "idle" }];
+  const startedAt = Date.now();
+  const pushed = await waiting;
+  assert.deepEqual(pushed.map((m) => m.msg_id), ["fast1"]);
+  assert.ok(Date.now() - startedAt < 500, "应在快轮询窗口内送达而非等待 5 秒慢周期");
+});

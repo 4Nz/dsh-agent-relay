@@ -670,6 +670,60 @@ test("Claude 终端持有的会话：消息记为 queued 并触发推送检查�
   assert.equal(triggered, 1);
 });
 
+test("Claude 会话忙碌或队列已有消息时，send 立即返回 queued 不被 onQueued 阻塞", async (t) => {
+  let release;
+  let triggered = 0;
+  const gate = new Promise((r) => (release = r));
+  const { relay, adapters, store, setSendResult } = setup(t, {
+    onQueued: async () => {
+      triggered++;
+      await gate;
+    },
+  });
+  setSendResult({ status: "queued" });
+  adapters.get("claude").snapshot = async () => ({
+    closed: false,
+    cursor: null,
+    title: "忙碌会话",
+    cwd: null,
+    last_activity_at: null,
+    runtime: "busy",
+    held: true,
+    runtime_error: null,
+    check_error: null,
+    finished_turn: null,
+    last_reply: null,
+  });
+  const pendingBusy = relay.call("send", { agent: "claude", external_session_id: "busy-s", content: "忙时消息" });
+  const busyRes = await Promise.race([pendingBusy, new Promise((r) => setTimeout(() => r(null), 100))]);
+  assert.ok(busyRes, "目标会话 busy 时 send 不应等待 onQueued 完成");
+  assert.equal(busyRes.value.message.status, "queued");
+  assert.equal(triggered, 1);
+
+  // 空闲但已有未 ack 的 channel inFlight 消息时也不阻塞发送返回。
+  adapters.get("claude").snapshot = async () => ({
+    closed: false,
+    cursor: null,
+    title: "有队头会话",
+    cwd: null,
+    last_activity_at: null,
+    runtime: "idle",
+    held: true,
+    runtime_error: null,
+    check_error: null,
+    finished_turn: null,
+    last_reply: null,
+  });
+  store.messages.create({ id: "head", agent: "claude", external_session_id: "queue-s", content: "前条", created_at: 1000, status: "queued" });
+  store.messages.transition({ id: "head", expected_status: "queued", status: "sent", sent_at: 1001, external_ref: "channel:head" });
+  const pendingQueued = relay.call("send", { agent: "claude", external_session_id: "queue-s", content: "后条" });
+  const queuedRes = await Promise.race([pendingQueued, new Promise((r) => setTimeout(() => r(null), 100))]);
+  assert.ok(queuedRes, "队头已有未 ack 消息时 send 不应等待 onQueued 完成");
+  assert.equal(queuedRes.value.message.status, "queued");
+  assert.equal(triggered, 2);
+  release();
+});
+
 
 test("手动查阅成功观察标题，关闭或查询异常不触发同步", async t => {
   const observed = [];

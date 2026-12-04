@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createClaudeAdapter } from "../../lib/adapters/claude/index.js";
+import { createClaudeAdapter, createClaudeSessionWatcher } from "../../lib/adapters/claude/index.js";
+import { createClaudeAgentList } from "../../lib/adapters/claude/agents.js";
 import { parseTranscript, finishedTurn } from "../../lib/adapters/claude/transcript.js";
 
 const ID = "11111111-2222-3333-4444-555555555555";
@@ -297,4 +298,96 @@ test("Claude 仅改名也通过增量检测返回最新标题", async t => {
  appendFileSync(file,line({type:"custom-title",customTitle:"新名称"}));
  const page=await a.incremental(ID,base);
  assert.equal(page.title,"新名称");assert.deepEqual(page.events,[]);
+});
+
+test("createClaudeAgentList 支持并发合并、短 TTL 缓存、fresh 绕过且不缓存失败", async () => {
+  let nowMs = 10_000;
+  let calls = 0;
+  let nextResult = { code: 0, stdout: JSON.stringify([{ pid: 1, sessionId: ID, status: "busy" }]), stderr: "", timedOut: false };
+  let release;
+  let gate = null;
+  const run = async () => {
+    calls++;
+    if (gate) await gate;
+    return nextResult;
+  };
+  const listAgents = createClaudeAgentList(run, 5_000, { cacheMs: 1_000, now: () => nowMs });
+
+  // 并发 single-flight 合并为 1 次 CLI 调用。
+  gate = new Promise((r) => (release = r));
+  const [p1, p2] = [listAgents(), listAgents()];
+  release();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  gate = null;
+  assert.equal(calls, 1);
+  assert.deepEqual(r1, r2);
+
+  // 缓存窗口内直接复用，不重复执行 CLI。
+  nowMs += 500;
+  assert.deepEqual(await listAgents(), r1);
+  assert.equal(calls, 1);
+
+  // fresh: true 立即绕过缓存拿到最新状态。
+  nextResult = { code: 0, stdout: JSON.stringify([{ pid: 1, sessionId: ID, status: "idle" }]), stderr: "", timedOut: false };
+  const fresh = await listAgents({ fresh: true });
+  assert.equal(calls, 2);
+  assert.equal(fresh[0].status, "idle");
+
+  // 超过 TTL 后且失败不缓存：下次立即重查。
+  nowMs += 2_000;
+  nextResult = { code: 1, stdout: "", stderr: "transient", timedOut: false };
+  assert.match(await listAgents(), /退出码 1：transient/);
+  assert.equal(calls, 3);
+  nextResult = { code: 0, stdout: JSON.stringify([{ pid: 1, sessionId: ID, status: "idle" }]), stderr: "", timedOut: false };
+  assert.equal((await listAgents())[0].status, "idle");
+  assert.equal(calls, 4);
+});
+
+test("共享 listAgents 时 snapshot 与 channel 发送只查一次进程状态，且 channel 路径不重复扫描历史", async (t) => {
+  const { dir, file } = fixture(t);
+  writeFileSync(file, prompt("任务", 1) + reply("结果", 2));
+  const r = runner({ agents: [{ pid: 7, sessionId: ID, status: "busy" }], onPrint: () => assert.fail("不应执行 -p") });
+  const listAgents = createClaudeAgentList(r.run, 5_000, { cacheMs: 1_000 });
+  const channel = {
+    accept: async (sessionId) => {
+      const agents = await listAgents();
+      return Array.isArray(agents) && agents.some((a) => a.sessionId === sessionId)
+        ? { status: "queued" }
+        : { status: "rejected", reason: "未启用" };
+    },
+  };
+  const a = adapter(dir, r.run, { channel, listAgents });
+  const snap = await a.snapshot(ID);
+  assert.equal(snap.runtime, "busy");
+  // 破坏文件内容验证 channel 发送路径不会二次读取 transcript。
+  writeFileSync(file, "坏行\n" + reply("b", 2));
+  assert.deepEqual(await a.sendMessage(ID, "排队消息"), { status: "queued" });
+  assert.equal(r.calls.length, 1, "snapshot + sendMessage + channel.accept 应复用同一次 claude agents");
+});
+
+test("createClaudeSessionWatcher 监听会话 JSONL 追加并在停止后释放", async (t) => {
+  const { dir, file } = fixture(t);
+  writeFileSync(file, prompt("开始", 1));
+  const watchSession = createClaudeSessionWatcher({ projectsDir: dir, debounceMs: 20 });
+  let hits = 0;
+  let notify;
+  const fired = new Promise((r) => (notify = r));
+  const stop = watchSession(ID, () => {
+    hits++;
+    notify();
+  });
+  t.after(() => stop());
+  // 等待异步定位文件并挂载 watch。
+  await new Promise((r) => setTimeout(r, 60));
+  appendFileSync(file, reply("结束", 2));
+  await Promise.race([
+    fired,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("watcher 超时未触发")), 1000)),
+  ]);
+  assert.ok(hits >= 1);
+  const beforeStop = hits;
+  stop();
+  appendFileSync(file, reply("停止后", 3));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(hits, beforeStop);
 });
