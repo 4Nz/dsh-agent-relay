@@ -25,6 +25,7 @@ import {
 } from "./reader.js";
 import {
   connectCodexVisibleStarter,
+  connectCodexVisibleWaker,
   type CodexVisibleStarterClient,
   type CodexVisibleStarterOptions,
 } from "./stdio.js";
@@ -34,8 +35,15 @@ export interface CodexAdapterOptions extends CodexReaderOptions {
   connectVisibleStarter?: (
     options?: Pick<CodexVisibleStarterOptions, "onNotification" | "onClose">,
   ) => Promise<CodexClient & { closed?: Promise<void> }>;
+  connectVisibleWaker?: (
+    options?: Pick<CodexVisibleStarterOptions, "onNotification" | "onClose">,
+  ) => Promise<CodexClient & { closed?: Promise<void> }>;
   bindings?: CodexBindings;
   bootstrapTimeoutMs?: number;
+  // 未加载会话队列唤醒后等待队列开始消费的宽限期、轮次结束后排空防抖及长任务定期核查间隔。
+  wakeStartGraceMs?: number;
+  wakeSettleMs?: number;
+  wakeCheckIntervalMs?: number;
 }
 
 const BOOTSTRAP_PROMPT = "会话初始化确认：请仅回复 OK，不要调用任何工具。";
@@ -154,6 +162,17 @@ export function createCodexAdapter(
   let disposed = false;
   const sending = new Set<string>();
   const activeStarters = new Set<CodexClient>();
+  interface WakerHandle {
+    closing: boolean;
+    onNewQueued(): void;
+    close(): void;
+  }
+  const activeWakers = new Map<string, WakerHandle>();
+  const rewakeRequested = new Set<string>();
+  const canWakeUnloaded = Boolean(options.connectVisibleWaker) || !options.connect;
+  const wakeStartGraceMs = options.wakeStartGraceMs ?? 3_000;
+  const wakeSettleMs = options.wakeSettleMs ?? 400;
+  const wakeCheckIntervalMs = options.wakeCheckIntervalMs ?? 5 * 60_000;
   const openVisibleStarter = (
     hooks?: Pick<CodexVisibleStarterOptions, "onNotification" | "onClose">,
   ): Promise<CodexClient & { closed?: Promise<void> }> => {
@@ -161,6 +180,244 @@ export function createCodexAdapter(
     if (options.connect) return options.connect();
     return connectCodexVisibleStarter({ ...options, ...hooks }) as Promise<CodexVisibleStarterClient>;
   };
+  const openVisibleWaker = (
+    hooks?: Pick<CodexVisibleStarterOptions, "onNotification" | "onClose">,
+  ): Promise<CodexClient & { closed?: Promise<void> }> => {
+    if (options.connectVisibleWaker) return options.connectVisibleWaker(hooks);
+    return connectCodexVisibleWaker({ ...options, ...hooks }) as Promise<CodexVisibleStarterClient>;
+  };
+
+  // 向已有非专用会话入队后异步唤醒未加载（notLoaded）的会话：
+  // 通过短生命周期 stdio app-server 调 thread/resume——若桌面已持有则立即收到 active writer 拒绝并退出，
+  // 若无人持有则由 Codex 官方队列机制自动消费队列项，排空回落 idle 后立即退出释放写锁。
+  function wakeUnloadedThread(sessionId: string): void {
+    if (disposed || !canWakeUnloaded) return;
+    const existing = activeWakers.get(sessionId);
+    if (existing) {
+      if (existing.closing) rewakeRequested.add(sessionId);
+      else existing.onNewQueued();
+      return;
+    }
+
+    let waker: (CodexClient & { closed?: Promise<void> }) | undefined;
+    let resumed = false;
+    let activeTurn = false;
+    let checking = false;
+    let cleanedUp = false;
+    let generation = 0;
+    let idleNonEmptyChecks = 0;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let checkTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimers = () => {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = undefined; }
+      if (settleTimer) { clearTimeout(settleTimer); settleTimer = undefined; }
+      if (checkTimer) { clearTimeout(checkTimer); checkTimer = undefined; }
+    };
+    const clearSettleTimer = () => {
+      if (settleTimer) { clearTimeout(settleTimer); settleTimer = undefined; }
+    };
+    const clearGraceTimer = () => {
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = undefined; }
+    };
+
+    const finalizeCleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      clearTimers();
+      handle.closing = true;
+      const done = waker?.closed ?? Promise.resolve();
+      void done.finally(() => {
+        if (activeWakers.get(sessionId) === handle) activeWakers.delete(sessionId);
+        if (!disposed && rewakeRequested.delete(sessionId)) {
+          wakeUnloadedThread(sessionId);
+        }
+      });
+    };
+
+    const releaseWaker = () => {
+      if (handle.closing) return;
+      handle.closing = true;
+      clearTimers();
+      if (waker) {
+        try {
+          waker.close();
+        } catch {
+          /* 忽略重复关闭 */
+        }
+      }
+      finalizeCleanup();
+    };
+
+    const scheduleSettleCheck = () => {
+      if (disposed || handle.closing || !resumed) return;
+      clearSettleTimer();
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined;
+        void checkDrainAndRelease();
+      }, wakeSettleMs);
+      settleTimer.unref?.();
+    };
+
+    const schedulePeriodicCheck = () => {
+      if (disposed || handle.closing || !resumed || wakeCheckIntervalMs <= 0) return;
+      if (checkTimer) clearTimeout(checkTimer);
+      checkTimer = setTimeout(() => {
+        checkTimer = undefined;
+        void checkDrainAndRelease(true).finally(() => {
+          if (!disposed && !handle.closing) schedulePeriodicCheck();
+        });
+      }, wakeCheckIntervalMs);
+      checkTimer.unref?.();
+    };
+
+    const checkDrainAndRelease = async (force = false) => {
+      if (disposed || handle.closing || !waker || !resumed || checking || (!force && activeTurn)) return;
+      checking = true;
+      const snapGen = generation;
+      try {
+        const readRes = object(
+          object(await waker.request("thread/read", { threadId: sessionId })).thread,
+        );
+        const statusType = string(object(readRes.status).type);
+        if (statusType === "active") {
+          activeTurn = true;
+          idleNonEmptyChecks = 0;
+          return;
+        }
+        activeTurn = false;
+        const queueRes = object(
+          await waker.request("thread/queue/list", { threadId: sessionId }),
+        );
+        const queuedItems = Array.isArray(queueRes.data) ? queueRes.data : [];
+        if (generation !== snapGen) {
+          scheduleSettleCheck();
+          return;
+        }
+        if (queuedItems.length > 0) {
+          idleNonEmptyChecks++;
+          if (idleNonEmptyChecks < 5) {
+            scheduleSettleCheck();
+            return;
+          }
+        }
+        releaseWaker();
+      } catch {
+        releaseWaker();
+      } finally {
+        checking = false;
+      }
+    };
+
+    const handle: WakerHandle = {
+      closing: false,
+      onNewQueued() {
+        generation++;
+        idleNonEmptyChecks = 0;
+        clearSettleTimer();
+        if (resumed && !activeTurn) {
+          clearGraceTimer();
+          graceTimer = setTimeout(() => {
+            graceTimer = undefined;
+            void checkDrainAndRelease();
+          }, wakeStartGraceMs);
+          graceTimer.unref?.();
+        }
+      },
+      close() {
+        rewakeRequested.delete(sessionId);
+        releaseWaker();
+      },
+    };
+    activeWakers.set(sessionId, handle);
+
+    void (async () => {
+      try {
+        waker = await openVisibleWaker({
+          onNotification: (method, params) => {
+            const payload =
+              params && typeof params === "object" && !Array.isArray(params)
+                ? (params as RecordValue)
+                : null;
+            const tid = typeof payload?.threadId === "string" ? payload.threadId : null;
+            if (tid !== sessionId) return;
+            if (method === "turn/started") {
+              activeTurn = true;
+              generation++;
+              idleNonEmptyChecks = 0;
+              clearSettleTimer();
+              clearGraceTimer();
+              return;
+            }
+            if (method === "thread/queue/changed") {
+              generation++;
+              idleNonEmptyChecks = 0;
+              clearSettleTimer();
+              return;
+            }
+            if (method === "thread/status/changed") {
+              const statusObj =
+                payload?.status && typeof payload.status === "object" && !Array.isArray(payload.status)
+                  ? (payload.status as RecordValue)
+                  : null;
+              const statusType = typeof statusObj?.type === "string" ? statusObj.type : null;
+              if (statusType === "active") {
+                activeTurn = true;
+                generation++;
+                idleNonEmptyChecks = 0;
+                clearSettleTimer();
+                clearGraceTimer();
+              } else if (statusType === "idle" || statusType === "systemError") {
+                activeTurn = false;
+                if (resumed) scheduleSettleCheck();
+              }
+              return;
+            }
+            if (method === "turn/completed") {
+              activeTurn = false;
+              if (resumed) scheduleSettleCheck();
+            }
+          },
+          onClose: () => {
+            finalizeCleanup();
+          },
+        });
+      } catch {
+        finalizeCleanup();
+        return;
+      }
+      if (disposed || handle.closing) {
+        releaseWaker();
+        return;
+      }
+      try {
+        const resumeRes = object(await waker.request("thread/resume", { threadId: sessionId }));
+        const threadObj =
+          resumeRes.thread && typeof resumeRes.thread === "object" && !Array.isArray(resumeRes.thread)
+            ? (resumeRes.thread as RecordValue)
+            : null;
+        const statusObj =
+          threadObj?.status && typeof threadObj.status === "object" && !Array.isArray(threadObj.status)
+            ? (threadObj.status as RecordValue)
+            : null;
+        if (statusObj?.type === "active") activeTurn = true;
+        resumed = true;
+        schedulePeriodicCheck();
+        if (!activeTurn) {
+          graceTimer = setTimeout(() => {
+            graceTimer = undefined;
+            void checkDrainAndRelease();
+          }, wakeStartGraceMs);
+          graceTimer.unref?.();
+        }
+      } catch {
+        // 目标若已被桌面持有（already has an active writer），原活跃实例会自动消费队列，无需重试。
+        rewakeRequested.delete(sessionId);
+        releaseWaker();
+      }
+    })();
+  }
   async function writer(): Promise<CodexClient> {
     if (disposed) throw new AdapterError("unavailable", "Codex Adapter 已停止");
     if (!writeConnection) {
@@ -285,6 +542,15 @@ export function createCodexAdapter(
         }
       }
       activeStarters.clear();
+      rewakeRequested.clear();
+      for (const waker of activeWakers.values()) {
+        try {
+          waker.close();
+        } catch {
+          /* 已断开的连接无需重试。 */
+        }
+      }
+      activeWakers.clear();
       const pending = writeConnection;
       writeConnection = undefined;
       if (pending) {
@@ -634,6 +900,8 @@ export function createCodexAdapter(
         );
         const queueId = string(object(result.queuedSubmission).id);
         if (!queueId.trim()) bad();
+        // 若目标会话当前未被桌面加载（notLoaded），后台经短生命周期 thread/resume 唤醒消费并在排空后自动释放写锁。
+        wakeUnloadedThread(sessionId);
         return { status: "sent", external_ref: queueId };
       } catch (error) {
         if (error instanceof CodexTransportError) writeConnection = undefined;
