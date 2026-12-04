@@ -165,10 +165,10 @@ export function createClaudeAdapter(
     }
   }
   // `claude agents --json` 只列出有进程持有的会话；不在列表中表示无进程持有。
-  async function runtimes(): Promise<Map<string, Runtime> | string> {
+  async function runtimes(fresh = false): Promise<Map<string, Runtime> | string> {
     let list: { sessionId: string; status: string | null }[];
     if (options.listAgents) {
-      const agents = await options.listAgents();
+      const agents = await options.listAgents(fresh ? { fresh: true } : undefined);
       if (typeof agents === "string") return agents;
       list = agents;
     } else {
@@ -208,8 +208,8 @@ export function createClaudeAdapter(
     }
     return map;
   }
-  async function runtimeOf(sessionId: string): Promise<Runtime> {
-    const all = await runtimes();
+  async function runtimeOf(sessionId: string, fresh = false): Promise<Runtime> {
+    const all = await runtimes(fresh);
     if (typeof all === "string")
       return { runtime: "unknown", held: true, error: all };
     return all.get(sessionId) ?? { runtime: "idle", held: false, error: null };
@@ -218,13 +218,21 @@ export function createClaudeAdapter(
   async function send(sessionId: string, text: string, visibleOnly = false): Promise<SendResult> {
     const file = await findFile(sessionId);
     if (!file) return { status: "rejected", reason: "会话不存在" };
-    const state = await runtimeOf(sessionId);
+    let state = await runtimeOf(sessionId);
     // 被终端持有（忙碌或空闲）：不用 --resume 注入，也不必预先全量扫描历史记录，直接交给 channel 排队。
     if (!state.error && state.held && options.channel)
       return options.channel.accept(sessionId);
-    const refusal = refuse(state);
+    let refusal = refuse(state);
     if (refusal) return { status: "rejected", reason: refusal };
-    if (visibleOnly) return { status: "rejected", reason: "目标 Claude 未在终端中运行，请打开原会话并启用 channel；不使用后台 resume" };
+    if (visibleOnly) {
+      // 缓存可能滞后于刚刚重新打开的终端，先强制刷新一次再决定是否拒绝可见发送。
+      state = await runtimeOf(sessionId, true);
+      if (!state.error && state.held && options.channel)
+        return options.channel.accept(sessionId);
+      refusal = refuse(state);
+      if (refusal) return { status: "rejected", reason: refusal };
+      return { status: "rejected", reason: "目标 Claude 未在终端中运行，请打开原会话并启用 channel；不使用后台 resume" };
+    }
     // 仅后台 --resume 路径需要发送前扫描，取得文件身份与读至的字节偏移；之后轮询只读新增字节。
     const reader = new TranscriptReader(file);
     let before: Transcript;
@@ -236,6 +244,12 @@ export function createClaudeAdapter(
         `无法读取会话记录：${message(error)}`,
       );
     }
+    // 扫描历史后、启动后台 --resume 前强制刷新持有状态，防止缓存过期或竞态导致向终端持有会话注入。
+    const latest = await runtimeOf(sessionId, true);
+    if (!latest.error && latest.held && options.channel)
+      return options.channel.accept(sessionId);
+    const latestRefusal = refuse(latest);
+    if (latestRefusal) return { status: "rejected", reason: latestRefusal };
     const child = run(
       [
         "-p",

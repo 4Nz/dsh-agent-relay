@@ -350,3 +350,54 @@ test("start 在队列等待忙转闲期间使用自适应快轮询", async (t) =
   assert.deepEqual(pushed.map((m) => m.msg_id), ["fast1"]);
   assert.ok(Date.now() - startedAt < 500, "应在快轮询窗口内送达而非等待 5 秒慢周期");
 });
+
+test("/clear 切换会话发生在缓存窗口或异步进度核查期间时，不把旧会话消息错投到新会话", async (t) => {
+  const { createClaudeAgentList } = await import("../../lib/adapters/claude/agents.js");
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-clear-race-"));
+  const store = openRelayStore({ dataDir });
+  const clock = { now: 1_000_000 };
+  let liveAgents = [{ pid: 10, sessionId: S1, status: "idle" }];
+  const listAgents = createClaudeAgentList(
+    async () => ({ code: 0, stdout: JSON.stringify(liveAgents), stderr: "", timedOut: false }),
+    5_000,
+    { cacheMs: 1_000, now: () => clock.now },
+  );
+  // 场景 1：缓存窗口内 PID 10 从 S1 /clear 切到 S2，poll() 不得用缓存把 S1 的消息推给 PID 10。
+  await listAgents();
+  liveAgents = [{ pid: 10, sessionId: S2, status: "idle" }];
+  const channel1 = createClaudeChannelService({
+    store,
+    listAgents,
+    now: () => clock.now,
+  });
+  t.after(() => {
+    channel1.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  store.messages.create({ id: "stale-s1", agent: "claude", external_session_id: S1, content: "给S1的消息", created_at: clock.now, status: "queued" });
+  const res1 = await channel1.poll({ pid: 10, session_id: S1, version: null }, 40);
+  assert.deepEqual(res1, []);
+  assert.equal(store.messages.get("stale-s1").status, "queued");
+
+  // 场景 2：即使 tick(fresh=true)，在异步 inspectMessage 期间 PID 10 从 S1 /clear 切到 S2，投递前复核应拦下。
+  liveAgents = [{ pid: 10, sessionId: S1, status: "idle" }];
+  const channel2 = createClaudeChannelService({
+    store,
+    listAgents,
+    now: () => clock.now,
+    idleInspectGraceMs: 0,
+    inspectMessage: async () => {
+      // 模拟异步核查期间用户执行了 /clear 切到 S2
+      liveAgents = [{ pid: 10, sessionId: S2, status: "idle" }];
+      return { status: "completed", reply: "旧轮已完成" };
+    },
+  });
+  t.after(() => channel2.dispose());
+  store.messages.create({ id: "head-s1", agent: "claude", external_session_id: S1, content: "前条", created_at: clock.now - 5000, status: "queued" });
+  store.messages.transition({ id: "head-s1", expected_status: "queued", status: "sent", sent_at: clock.now - 5000, external_ref: "channel:head-s1" });
+  const waiting = channel2.poll({ pid: 10, session_id: S1, version: null }, 60);
+  await channel2.tick({ fresh: true });
+  assert.deepEqual(await waiting, []);
+  assert.equal(store.messages.get("stale-s1").status, "queued");
+});

@@ -391,3 +391,48 @@ test("createClaudeSessionWatcher 监听会话 JSONL 追加并在停止后释放"
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(hits, beforeStop);
 });
+
+test("缓存命中 held=false 但启动 --resume 前会话已被终端持有时，强制刷新后转交 channel 或拒绝，不启动后台进程", async (t) => {
+  const { dir, file } = fixture(t);
+  writeFileSync(file, prompt("任务", 1) + reply("结果", 2));
+  let nowMs = 10_000;
+  let currentAgents = [];
+  let printCalled = 0;
+  const run = async (args) => {
+    if (args[0] === "agents") {
+      return { code: 0, stdout: JSON.stringify(currentAgents), stderr: "", timedOut: false };
+    }
+    printCalled++;
+    return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+  };
+  const listAgents = createClaudeAgentList(run, 5_000, { cacheMs: 1_000, now: () => nowMs });
+  // 先预热缓存为“无进程持有”
+  assert.deepEqual(await listAgents(), []);
+  // 缓存有效期内终端打开并进入 busy
+  currentAgents = [{ pid: 88, sessionId: ID, status: "busy" }];
+
+  // 配置了 channel 时应转交 channel 排队，不启动 -p --resume
+  let acceptedCount = 0;
+  const withChannel = adapter(dir, run, {
+    listAgents,
+    channel: {
+      accept: async (sessionId) => {
+        acceptedCount++;
+        return { status: "queued" };
+      },
+    },
+  });
+  assert.deepEqual(await withChannel.sendMessage(ID, "不该走 resume"), { status: "queued" });
+  assert.equal(acceptedCount, 1);
+  assert.equal(printCalled, 0);
+
+  // 未配置 channel 时应明确拒绝，同样不启动 -p --resume
+  currentAgents = [];
+  await listAgents({ fresh: true });
+  currentAgents = [{ pid: 88, sessionId: ID, status: "busy" }];
+  const withoutChannel = adapter(dir, run, { listAgents });
+  const rejected = await withoutChannel.sendMessage(ID, "无 channel 应拒绝");
+  assert.equal(rejected.status, "rejected");
+  assert.match(rejected.reason, /处理中/);
+  assert.equal(printCalled, 0);
+});

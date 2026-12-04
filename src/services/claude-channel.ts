@@ -335,13 +335,14 @@ export function createClaudeChannelService({
       syncFastPoll(queuedIds);
       return;
     }
-    const agents = await listAgents(fresh ? { fresh: true } : undefined);
-    if (typeof agents === "string") {
-      onError(new Error(`无法查询 Claude 会话状态：${agents}`));
+    const currentAgents = await listAgents(fresh ? { fresh: true } : undefined);
+    if (typeof currentAgents === "string") {
+      onError(new Error(`无法查询 Claude 会话状态：${currentAgents}`));
       syncFastPoll(queuedIds);
       return;
     }
-    for (const agent of agents) {
+    let verifiedAgents: ClaudeAgentEntry[] | null = fresh ? currentAgents : null;
+    for (const agent of currentAgents) {
       if (agent.status !== "idle") continue;
       const entry = entryOf(agent);
       if (!entry || !entry.waiters.length) continue;
@@ -353,8 +354,22 @@ export function createClaudeChannelService({
         .filter((m) => !unblocked.has(m.id));
       if (blocking.length > 0) {
         const cleared = await resolveBlockingInFlight(agent.sessionId, blocking, fresh);
+        verifiedAgents = null;
         if (!cleared || !entry.waiters.length) continue;
       }
+      // 投递前必须使用最新进程视图核验：避免命中短缓存或异步核查期间发生 /clear 切换会话/转忙导致错投。
+      if (!verifiedAgents) {
+        const verified = await listAgents({ fresh: true });
+        if (typeof verified === "string") {
+          onError(new Error(`无法复核 Claude 会话状态：${verified}`));
+          continue;
+        }
+        verifiedAgents = verified;
+      }
+      const liveAgent = verifiedAgents.find((a) => a.sessionId === agent.sessionId);
+      if (!liveAgent || liveAgent.status !== "idle") continue;
+      const liveEntry = entryOf(liveAgent);
+      if (!liveEntry || liveEntry.pid !== entry.pid || !liveEntry.waiters.length) continue;
       const ok = store.messages.transition({
         id: next.id,
         expected_status: "queued",
@@ -363,7 +378,7 @@ export function createClaudeChannelService({
         external_ref: `channel:${next.id}`,
       });
       if (ok) {
-        deliver(entry, { msg_id: next.id, content: next.content });
+        deliver(liveEntry, { msg_id: next.id, content: next.content });
         if (store.messages.queued("claude", agent.sessionId).length === 0) {
           clearFollowUps(agent.sessionId);
         }
