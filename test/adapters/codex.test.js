@@ -675,4 +675,168 @@ test('Codex 已有未加载会话入队后自动通过短生命周期 thread/res
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(handoffWakerOpens, 1, 'auto starter 退出后应自动补拉起 waker');
   assert.equal(handoffWakerResumes, 1, '补拉起的 waker 应执行 thread/resume 消费队列');
+
+  // 场景 7：thread/resume 单次请求超时（connectionAlive=true）且已发出 turn/started 时，不得误杀正在执行的唤醒器。
+  let resumeTimeoutClosed = 0;
+  let resumeTimeoutHooks;
+  let resumeTimeoutStatus = 'active';
+  const resumeTimeoutAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    wakeStartGraceMs: 20,
+    wakeSettleMs: 15,
+    wakeCheckIntervalMs: 30,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request() {
+        return { queuedSubmission: { id: 'q-resume-timeout' } };
+      },
+    }),
+    connectVisibleWaker: async (hooks) => {
+      resumeTimeoutHooks = hooks;
+      return {
+        transport: 'stdio',
+        closed: Promise.resolve(),
+        async request(method) {
+          if (method === 'thread/resume') {
+            hooks?.onNotification?.('turn/started', { threadId: ID, turn: { id: 't-resume-timeout' } });
+            throw new CodexTransportError('Codex 请求超时', true, true);
+          }
+          if (method === 'thread/read') return { thread: { id: ID, status: { type: resumeTimeoutStatus } } };
+          if (method === 'thread/queue/list') return { data: [], nextCursor: null };
+          throw new Error(`unexpected: ${method}`);
+        },
+        close() {
+          resumeTimeoutClosed++;
+          hooks?.onClose?.();
+        },
+      };
+    },
+  });
+  t.after(() => resumeTimeoutAdapter.dispose());
+  assert.equal((await resumeTimeoutAdapter.sendMessage(ID, 'resume 超时任务')).status, 'sent');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(resumeTimeoutClosed, 0, 'thread/resume 单次超时但子进程存活且已开始轮次时，不得关闭唤醒器');
+  resumeTimeoutStatus = 'idle';
+  resumeTimeoutHooks.onNotification('turn/completed', { threadId: ID, turn: { id: 't-resume-timeout', status: 'completed' } });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(resumeTimeoutClosed, 1, '轮次完成且队列空后应正常关闭唤醒器');
+
+  // 场景 8：队列非空且处于重试退避间隙时，唤醒器在 wakeNonEmptyWaitMs 窗口内不提前退出，待重试轮次完成后再释放。
+  let retryClosed = 0;
+  let retryHooks;
+  let retryQueue = [{ id: 'q-retry-1' }];
+  let retryStatus = 'idle';
+  const retryAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    wakeStartGraceMs: 15,
+    wakeSettleMs: 10,
+    wakeNonEmptyWaitMs: 160,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request() {
+        return { queuedSubmission: { id: 'q-retry-1' } };
+      },
+    }),
+    connectVisibleWaker: async (hooks) => {
+      retryHooks = hooks;
+      return {
+        transport: 'stdio',
+        closed: Promise.resolve(),
+        async request(method) {
+          if (method === 'thread/resume') return { thread: { id: ID, status: { type: 'idle' } } };
+          if (method === 'thread/read') return { thread: { id: ID, status: { type: retryStatus } } };
+          if (method === 'thread/queue/list') return { data: [...retryQueue], nextCursor: null };
+          throw new Error(`unexpected: ${method}`);
+        },
+        close() {
+          retryClosed++;
+          hooks?.onClose?.();
+        },
+      };
+    },
+  });
+  t.after(() => retryAdapter.dispose());
+  assert.equal((await retryAdapter.sendMessage(ID, '需要重试的消息')).status, 'sent');
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(retryClosed, 0, '非空队列在等待窗口内不得提前关闭唤醒器');
+  // 模拟 Codex 退避后重试出队并开始执行
+  retryQueue = [];
+  retryStatus = 'active';
+  retryHooks.onNotification('turn/started', { threadId: ID, turn: { id: 't-retry-1' } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(retryClosed, 0);
+  retryStatus = 'idle';
+  retryHooks.onNotification('turn/completed', { threadId: ID, turn: { id: 't-retry-1', status: 'completed' } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(retryClosed, 1, '重试轮次完成且队列清空后应关闭唤醒器');
+
+  // 场景 9：auto 启动器首轮执行中追发消息，Codex 在首轮完成时立即出队启动第二轮，启动器不得中断第二轮。
+  let activeFollowUpStarterClosed = 0;
+  let activeFollowUpWakerOpens = 0;
+  let activeFollowUpHooks;
+  let activeFollowUpStatus = 'active';
+  const activeFollowUpQueue = [];
+  const activeFollowUpAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    wakeStartGraceMs: 25,
+    wakeSettleMs: 20,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request(method) {
+        if (method === 'thread/queue/add') {
+          activeFollowUpQueue.push({ id: 'q-followup-2' });
+          return { queuedSubmission: { id: 'q-followup-2' } };
+        }
+        throw new Error(`unexpected: ${method}`);
+      },
+    }),
+    connectVisibleStarter: async (hooks) => {
+      activeFollowUpHooks = hooks;
+      let resolveClosed;
+      const closed = new Promise((r) => (resolveClosed = r));
+      return {
+        transport: 'stdio',
+        closed,
+        async request(method) {
+          if (method === 'thread/start') return { thread: { id: ID, status: { type: 'idle' } } };
+          if (method === 'turn/start') return { turn: { id: 'turn-auto-1' } };
+          if (method === 'thread/name/set') return { ok: true };
+          if (method === 'thread/read') return { thread: { id: ID, status: { type: activeFollowUpStatus } } };
+          if (method === 'thread/queue/list') return { data: [...activeFollowUpQueue], nextCursor: null };
+          throw new Error(`unexpected: ${method}`);
+        },
+        close() {
+          activeFollowUpStarterClosed++;
+          hooks?.onClose?.();
+          resolveClosed();
+        },
+      };
+    },
+    connectVisibleWaker: async () => {
+      activeFollowUpWakerOpens++;
+      throw new Error('不应在旧启动器直接消费追发轮次时拉起额外唤醒器');
+    },
+  });
+  t.after(() => activeFollowUpAdapter.dispose());
+  const startedFollowUp = await activeFollowUpAdapter.startVisibleSession({ cwd: workDir, content: '首轮任务', delivery: 'auto' });
+  assert.equal(startedFollowUp.status, 'started');
+  // 首轮仍在进行中追发第二条消息
+  assert.equal((await activeFollowUpAdapter.sendMessage(ID, '首轮中追发的第二条')).status, 'sent');
+  // 模拟首轮完成，同时 Codex 立即将第二条移出队列并启动 turn-auto-2
+  activeFollowUpQueue.length = 0;
+  activeFollowUpStatus = 'active';
+  activeFollowUpHooks.onNotification('turn/completed', { threadId: ID, turn: { id: 'turn-auto-1', status: 'completed' } });
+  activeFollowUpHooks.onNotification('turn/started', { threadId: ID, turn: { id: 'turn-auto-2' } });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(activeFollowUpStarterClosed, 0, '追发第二轮已开始时，首轮完成事件绝不得关闭旧启动器');
+  assert.equal(activeFollowUpWakerOpens, 0);
+  // 第二轮完成且队列已空，旧启动器正常释放写锁
+  activeFollowUpStatus = 'idle';
+  activeFollowUpHooks.onNotification('turn/completed', { threadId: ID, turn: { id: 'turn-auto-2', status: 'completed' } });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(activeFollowUpStarterClosed, 1, '追发轮次完成且队列清空后应自动关闭旧启动器释放写锁');
+  assert.equal(activeFollowUpWakerOpens, 0);
 });

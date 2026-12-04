@@ -17,7 +17,7 @@ export interface CodexVisibleStarterClient extends CodexClient {
   readonly closed: Promise<void>;
 }
 const METHODS = new Set(['thread/list', 'thread/read', 'thread/turns/list']);
-const VISIBLE_START_METHODS = new Set(['thread/start', 'turn/start', 'thread/name/set']);
+const VISIBLE_START_METHODS = new Set(['thread/start', 'turn/start', 'thread/name/set', 'thread/read', 'thread/queue/list']);
 const VISIBLE_WAKE_METHODS = new Set(['thread/resume', 'thread/read', 'thread/queue/list']);
 const MAX_MESSAGE = 16 * 1024 * 1024;
 const unavailable = (message: string) => new AdapterError('unavailable', message);
@@ -260,15 +260,15 @@ async function connectCodexShortLived(
   };
 }
 
-// 短生命周期桌面可见会话启动器：仅允许 thread/start、turn/start、thread/name/set，不允许 resume 已有会话；
-// 首轮结束后优雅退出进程以立即释放 Codex active writer 锁，避免在 Codex Desktop 中持续显示「已在另一个应用中打开」。
+// 短生命周期桌面可见会话启动器：仅允许新建、设标题、提交首轮及只读状态/队列核查，不允许 resume 已有会话；
+// 首轮及可能紧随其后的队列轮次全部排空后再优雅退出释放 active writer 锁，避免在 Codex Desktop 中持续显示「已在另一个应用中打开」。
 export async function connectCodexVisibleStarter(
   options: CodexVisibleStarterOptions = {},
 ): Promise<CodexVisibleStarterClient> {
   return connectCodexShortLived(
     options,
     VISIBLE_START_METHODS,
-    'Codex 桌面可见新建连接仅允许创建会话、设置标题与提交首轮',
+    'Codex 桌面可见新建连接仅允许创建会话、设置标题、查询状态/队列与提交首轮',
   );
 }
 
