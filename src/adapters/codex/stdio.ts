@@ -187,7 +187,7 @@ async function connectCodexShortLived(
           return;
         }
         if (!pending.delete(id)) return;
-        entry.reject(new CodexTransportError('Codex 请求超时', entry.dispatched));
+        entry.reject(new CodexTransportError('Codex 请求超时', entry.dispatched, true));
       }, timeout);
       pending.set(id, entry);
       try { send({ id, method, params }); entry.dispatched = true; }

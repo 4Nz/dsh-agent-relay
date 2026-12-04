@@ -25,7 +25,13 @@ export function codexEndpoint(options: CodexConnectionOptions = {}): string {
   return resolve(path);
 }
 export class CodexTransportError extends AdapterError {
-  constructor(message: string, readonly dispatched: boolean) { super('unavailable', message); }
+  constructor(
+    message: string,
+    readonly dispatched: boolean,
+    readonly connectionAlive = false,
+  ) {
+    super('unavailable', message);
+  }
 }
 export class CodexRpcError extends Error {
   constructor(readonly code: number, message: string) { super(message); this.name = 'CodexRpcError'; }

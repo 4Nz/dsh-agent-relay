@@ -162,6 +162,7 @@ export function createCodexAdapter(
   let disposed = false;
   const sending = new Set<string>();
   const activeStarters = new Set<CodexClient>();
+  const activeAutoStarters = new Map<string, CodexClient>();
   interface WakerHandle {
     closing: boolean;
     onNewQueued(): void;
@@ -192,6 +193,11 @@ export function createCodexAdapter(
   // 若无人持有则由 Codex 官方队列机制自动消费队列项，排空回落 idle 后立即退出释放写锁。
   function wakeUnloadedThread(sessionId: string): void {
     if (disposed || !canWakeUnloaded) return;
+    if (activeAutoStarters.has(sessionId)) {
+      // 本适配器刚创建的 auto 首轮启动器尚未完全退出释放写锁：记录待唤醒标记，待其退出后自动补拉起唤醒器。
+      rewakeRequested.add(sessionId);
+      return;
+    }
     const existing = activeWakers.get(sessionId);
     if (existing) {
       if (existing.closing) rewakeRequested.add(sessionId);
@@ -303,7 +309,12 @@ export function createCodexAdapter(
           }
         }
         releaseWaker();
-      } catch {
+      } catch (error) {
+        if (error instanceof CodexTransportError && error.connectionAlive) {
+          // 单次探活请求超时但子进程仍存活，不误杀正在消费队列的唤醒器；空闲态顺延复查，执行态交由事件或周期检查跟进。
+          if (!activeTurn) scheduleSettleCheck();
+          return;
+        }
         releaseWaker();
       } finally {
         checking = false;
@@ -388,7 +399,12 @@ export function createCodexAdapter(
         return;
       }
       if (disposed || handle.closing) {
-        releaseWaker();
+        try {
+          waker.close();
+        } catch {
+          /* 忽略重复关闭 */
+        }
+        finalizeCleanup();
         return;
       }
       try {
@@ -412,8 +428,9 @@ export function createCodexAdapter(
           graceTimer.unref?.();
         }
       } catch {
-        // 目标若已被桌面持有（already has an active writer），原活跃实例会自动消费队列，无需重试。
-        rewakeRequested.delete(sessionId);
+        // 目标若已被桌面持有（already has an active writer），原活跃实例会自动消费队列，无需重试；
+        // 但若此时恰有本适配器的 auto 启动器在场，保留待唤醒标记待其退出后补拉起。
+        if (!activeAutoStarters.has(sessionId)) rewakeRequested.delete(sessionId);
         releaseWaker();
       }
     })();
@@ -542,6 +559,7 @@ export function createCodexAdapter(
         }
       }
       activeStarters.clear();
+      activeAutoStarters.clear();
       rewakeRequested.clear();
       for (const waker of activeWakers.values()) {
         try {
@@ -636,6 +654,18 @@ export function createCodexAdapter(
       const completedTurns = new Set<string>();
       let resolveBootstrap: (() => void) | undefined;
       let starter: (CodexClient & { closed?: Promise<void> }) | undefined;
+      let autoStarterSettled = false;
+      function finishAutoStarter() {
+        if (autoStarterSettled) return;
+        autoStarterSettled = true;
+        const tid = targetThreadId;
+        if (tid && starter && activeAutoStarters.get(tid) === starter) {
+          activeAutoStarters.delete(tid);
+        }
+        if (!disposed && tid && rewakeRequested.delete(tid)) {
+          wakeUnloadedThread(tid);
+        }
+      }
       async function applyTitleOnce(client: CodexClient, tid: string) {
         if (!sessionTitle || titleApplied) return;
         try {
@@ -696,6 +726,7 @@ export function createCodexAdapter(
           },
           onClose: () => {
             if (starter) activeStarters.delete(starter);
+            if (delivery === "auto" && !starter?.closed) finishAutoStarter();
             resolveBootstrap?.();
           },
         });
@@ -704,6 +735,14 @@ export function createCodexAdapter(
           status: "rejected",
           reason: "无法启动本机 Codex CLI，无法创建桌面可见会话",
         };
+      }
+      if (disposed) {
+        try {
+          starter.close();
+        } catch {
+          /* 忽略重复关闭 */
+        }
+        return { status: "rejected", reason: "Codex Adapter 已停止" };
       }
       activeStarters.add(starter);
 
@@ -716,9 +755,16 @@ export function createCodexAdapter(
         id = string(object(created).id);
         checkId(id);
         targetThreadId = id;
+        if (delivery === "auto") {
+          activeAutoStarters.set(id, starter);
+          if (starter.closed) {
+            void starter.closed.finally(finishAutoStarter);
+          }
+        }
       } catch (error) {
         starter.close();
         activeStarters.delete(starter);
+        if (!starter.closed) finishAutoStarter();
         if (error instanceof CodexTransportError && !error.dispatched) {
           return {
             status: "rejected",
@@ -846,6 +892,7 @@ export function createCodexAdapter(
       } catch (error) {
         starter.close();
         activeStarters.delete(starter);
+        if (!starter.closed) finishAutoStarter();
         const rejected =
           error instanceof CodexRpcError &&
           [-32600, -32601, -32602, -32001].includes(error.code);

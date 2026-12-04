@@ -517,4 +517,162 @@ test('Codex 已有未加载会话入队后自动通过短生命周期 thread/res
   rewakeStatus = 'idle';
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(rewakeLog.includes('close:2'), true, '丢失完成事件时定期核查读到 idle 且队列空应自动释放');
+
+  // 场景 4：单次 thread/read 超时（connectionAlive=true）不得误杀正在消费队列的活跃唤醒器。
+  let transientReadCount = 0;
+  let transientClosed = 0;
+  let transientStatus = 'active';
+  const { CodexTransportError } = await import('../../lib/adapters/codex/rpc.js');
+  const transientAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    wakeStartGraceMs: 20,
+    wakeSettleMs: 15,
+    wakeCheckIntervalMs: 30,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request() {
+        return { queuedSubmission: { id: 'q-transient' } };
+      },
+    }),
+    connectVisibleWaker: async (hooks) => ({
+      transport: 'stdio',
+      closed: Promise.resolve(),
+      async request(method) {
+        if (method === 'thread/resume') {
+          return { thread: { id: ID, status: { type: 'active' } } };
+        }
+        if (method === 'thread/read') {
+          transientReadCount++;
+          if (transientReadCount === 1) {
+            throw new CodexTransportError('Codex 请求超时', true, true);
+          }
+          return { thread: { id: ID, status: { type: transientStatus } } };
+        }
+        if (method === 'thread/queue/list') return { data: [], nextCursor: null };
+        throw new Error(`unexpected: ${method}`);
+      },
+      close() {
+        transientClosed++;
+        hooks?.onClose?.();
+      },
+    }),
+  });
+  t.after(() => transientAdapter.dispose());
+  assert.equal((await transientAdapter.sendMessage(ID, '慢任务消息')).status, 'sent');
+  await new Promise((r) => setTimeout(r, 90));
+  assert.ok(transientReadCount >= 2, '单次超时后应继续定期核查');
+  assert.equal(transientClosed, 0, '单次 thread/read 超时且子进程存活时不得误杀活跃唤醒器');
+  transientStatus = 'idle';
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(transientClosed, 1, '后续读到 idle 且队列空后应正常释放唤醒器');
+
+  // 场景 5：openVisibleWaker 初始化尚未返回时调用 dispose()，resolve 后必须立即关闭子进程不泄漏。
+  let releasePendingWaker;
+  const pendingWakerGate = new Promise((r) => (releasePendingWaker = r));
+  let leakedClosed = 0;
+  let leakedResumed = 0;
+  const disposeRaceAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request() {
+        return { queuedSubmission: { id: 'q-dispose-race' } };
+      },
+    }),
+    connectVisibleWaker: async (hooks) => {
+      await pendingWakerGate;
+      return {
+        transport: 'stdio',
+        closed: Promise.resolve(),
+        async request(method) {
+          if (method === 'thread/resume') leakedResumed++;
+          return {};
+        },
+        close() {
+          leakedClosed++;
+          hooks?.onClose?.();
+        },
+      };
+    },
+  });
+  assert.equal((await disposeRaceAdapter.sendMessage(ID, '退出前消息')).status, 'sent');
+  await disposeRaceAdapter.dispose();
+  releasePendingWaker();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(leakedClosed, 1, 'dispose 期间完成初始化的 waker 必须立即关闭，不能泄漏子进程');
+  assert.equal(leakedResumed, 0, '已 dispose 的 waker 不得再发起 thread/resume');
+
+  // 场景 6：delivery="auto" 启动器仍在退出释放写锁期间收到后续 sendMessage，须待其 closed 后自动补拉起唤醒器。
+  const workDir = mkdtempSync(join(tmpdir(), 'relay-codex-auto-handoff-'));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+  let releaseStarterExit;
+  const starterExitGate = new Promise((r) => (releaseStarterExit = r));
+  let starterHooks;
+  let handoffWakerOpens = 0;
+  let handoffWakerResumes = 0;
+  const handoffAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    wakeStartGraceMs: 25,
+    wakeSettleMs: 15,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request(method) {
+        if (method === 'thread/queue/add') return { queuedSubmission: { id: 'q-after-auto' } };
+        throw new Error(`unexpected: ${method}`);
+      },
+    }),
+    connectVisibleStarter: async (hooks) => {
+      starterHooks = hooks;
+      return {
+        transport: 'stdio',
+        closed: starterExitGate,
+        async request(method) {
+          if (method === 'thread/start') return { thread: { id: ID, status: { type: 'idle' } } };
+          if (method === 'turn/start') return { turn: { id: 'turn-auto-1' } };
+          if (method === 'thread/name/set') return { ok: true };
+          return {};
+        },
+        close() {
+          hooks?.onClose?.();
+        },
+      };
+    },
+    connectVisibleWaker: async (hooks) => {
+      handoffWakerOpens++;
+      return {
+        transport: 'stdio',
+        closed: Promise.resolve(),
+        async request(method) {
+          if (method === 'thread/resume') {
+            handoffWakerResumes++;
+            return { thread: { id: ID, status: { type: 'idle' } } };
+          }
+          if (method === 'thread/read') return { thread: { id: ID, status: { type: 'idle' } } };
+          if (method === 'thread/queue/list') return { data: [], nextCursor: null };
+          return {};
+        },
+        close() {
+          hooks?.onClose?.();
+        },
+      };
+    },
+  });
+  t.after(() => handoffAdapter.dispose());
+  const autoStarted = await handoffAdapter.startVisibleSession({ cwd: workDir, content: '首轮任务', delivery: 'auto' });
+  assert.equal(autoStarted.status, 'started');
+  // 触发首轮完成，starter 进入优雅退出但尚未释放底层进程锁（starterExitGate 未放行）
+  starterHooks.onNotification('turn/completed', { threadId: ID, turn: { id: 'turn-auto-1', status: 'completed' } });
+  await new Promise((r) => setTimeout(r, 15));
+  // 此时追发第二条消息
+  assert.equal((await handoffAdapter.sendMessage(ID, '首轮退出间隙追发')).status, 'sent');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(handoffWakerOpens, 0, 'auto starter 彻底退出释放锁前不应抢先拉起 waker');
+  // starter 彻底退出后，应自动补拉起 waker 消费追发消息
+  releaseStarterExit();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(handoffWakerOpens, 1, 'auto starter 退出后应自动补拉起 waker');
+  assert.equal(handoffWakerResumes, 1, '补拉起的 waker 应执行 thread/resume 消费队列');
 });
