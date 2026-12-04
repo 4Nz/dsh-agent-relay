@@ -839,4 +839,55 @@ test('Codex 已有未加载会话入队后自动通过短生命周期 thread/res
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(activeFollowUpStarterClosed, 1, '追发轮次完成且队列清空后应自动关闭旧启动器释放写锁');
   assert.equal(activeFollowUpWakerOpens, 0);
+
+  // 场景 10：空闲态收到 thread/queue/changed（例如队列被清空且后续无新轮次）时，
+  // 必须重新安排排空核查并在确认队列为空后释放 auto 启动器写锁，不得永久挂起。
+  let queueChangedStarterClosed = 0;
+  let queueChangedHooks;
+  const queueChangedAdapter = createCodexAdapter({
+    bindings: store.codexSessions,
+    wakeStartGraceMs: 25,
+    wakeSettleMs: 20,
+    connect: async () => ({
+      transport: 'daemon',
+      close() {},
+      async request() {
+        return { queuedSubmission: { id: 'q-cancelled' } };
+      },
+    }),
+    connectVisibleStarter: async (hooks) => {
+      queueChangedHooks = hooks;
+      let resolveClosed;
+      const closed = new Promise((r) => (resolveClosed = r));
+      return {
+        transport: 'stdio',
+        closed,
+        async request(method) {
+          if (method === 'thread/start') return { thread: { id: ID, status: { type: 'idle' } } };
+          if (method === 'turn/start') return { turn: { id: 'turn-qc-1' } };
+          if (method === 'thread/name/set') return { ok: true };
+          if (method === 'thread/read') return { thread: { id: ID, status: { type: 'idle' } } };
+          if (method === 'thread/queue/list') return { data: [], nextCursor: null };
+          throw new Error(`unexpected: ${method}`);
+        },
+        close() {
+          queueChangedStarterClosed++;
+          hooks?.onClose?.();
+          resolveClosed();
+        },
+      };
+    },
+    connectVisibleWaker: async () => {
+      throw new Error('不应拉起额外 waker');
+    },
+  });
+  t.after(() => queueChangedAdapter.dispose());
+  assert.equal((await queueChangedAdapter.startVisibleSession({ cwd: workDir, content: '首轮', delivery: 'auto' })).status, 'started');
+  assert.equal((await queueChangedAdapter.sendMessage(ID, '会被取消的追发')).status, 'sent');
+  // 首轮完成进入空闲 settle 等待，期间收到 thread/queue/changed（队列已空且无新轮次启动）
+  queueChangedHooks.onNotification('turn/completed', { threadId: ID, turn: { id: 'turn-qc-1', status: 'completed' } });
+  await new Promise((r) => setTimeout(r, 5));
+  queueChangedHooks.onNotification('thread/queue/changed', { threadId: ID });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(queueChangedStarterClosed, 1, '空闲态收到 thread/queue/changed 后应重新安排排空核查并释放写锁');
 });

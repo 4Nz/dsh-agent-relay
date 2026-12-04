@@ -379,6 +379,7 @@ export function createCodexAdapter(
               generation++;
               nonEmptySince = null;
               clearSettleTimer();
+              if (resumed && !activeTurn) scheduleSettleCheck();
               return;
             }
             if (method === "thread/status/changed") {
@@ -834,6 +835,9 @@ export function createCodexAdapter(
               starterGeneration++;
               starterNonEmptySince = null;
               clearStarterSettle();
+              if (delivery === "auto" && targetTurnId && !starterActiveTurn) {
+                scheduleStarterDrainCheck(wakeSettleMs);
+              }
               return;
             }
             if (method === "turn/completed") {
