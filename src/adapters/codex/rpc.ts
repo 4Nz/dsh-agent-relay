@@ -28,6 +28,7 @@ export class CodexTransportError extends AdapterError {
   constructor(
     message: string,
     readonly dispatched: boolean,
+    // 单请求超时但底层 WebSocket 或 stdio 进程仍存活时为 true；调用方不应丢弃共享连接或误杀子进程。
     readonly connectionAlive = false,
   ) {
     super('unavailable', message);
@@ -169,7 +170,7 @@ export async function connectCodex(options: CodexConnectionOptions = {}): Promis
           return;
         }
         if (!pending.delete(id)) return;
-        entry.reject(new CodexTransportError('Codex 请求超时', entry.dispatched));
+        entry.reject(new CodexTransportError('Codex 请求超时', entry.dispatched, true));
       }, timeoutMs);
       pending.set(id, entry);
       try { send({ id, method, params }); entry.dispatched = true; } catch { stop(); }

@@ -117,7 +117,8 @@ rl.on('close', () => process.exit(0));
   }
   const started = await client.request('thread/start', { cwd: dir, sandbox: 'workspace-write' });
   assert.equal(started.thread.id, '11111111-1111-4111-8111-111111111111');
-  assert.equal((await client.request('thread/read', { threadId: started.thread.id })).thread.status.type, 'active');
+  const read = await client.request('thread/read', { threadId: started.thread.id });
+  assert.equal(read.thread.status.type, 'active');
   assert.deepEqual((await client.request('thread/queue/list', { threadId: started.thread.id })).data, []);
   const turn = await client.request('turn/start', { threadId: started.thread.id, input: [{ type: 'text', text: 'hi' }] });
   assert.equal(turn.turn.id, 'turn-starter-1');
