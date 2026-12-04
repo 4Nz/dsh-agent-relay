@@ -54,6 +54,7 @@ interface Waiter {
   timer: ReturnType<typeof setTimeout>;
 }
 interface Entry extends ChannelRegistration {
+  last_session_id: string | null;
   waiters: Waiter[];
 }
 
@@ -229,12 +230,27 @@ export function createClaudeChannelService({
     waiter.resolve([push]);
     return true;
   }
-  // Claude 进程与在线登记的对应：先按 pid，再按启动时的会话 ID。
-  function entryOf(agent: ClaudeAgentEntry): Entry | null {
+  // 记录各在线登记 PID 最近一次在 claude agents 中观测到的真实会话 ID。
+  function syncObservedSessions(agents: readonly ClaudeAgentEntry[]) {
+    for (const agent of agents) {
+      if (agent.pid === null) continue;
+      const entry = entries.get(agent.pid);
+      if (entry) entry.last_session_id = agent.sessionId;
+    }
+  }
+  // Claude 进程与在线登记的对应：先按 pid；仅当登记 PID 未在实时列表被其它进程/会话占用且未切离初始会话时，再按启动会话 ID 兜底。
+  function entryOf(agent: ClaudeAgentEntry, allAgents: readonly ClaudeAgentEntry[]): Entry | null {
     const byPid = agent.pid !== null ? entries.get(agent.pid) : undefined;
     if (byPid && online(byPid)) return byPid;
-    for (const entry of entries.values())
-      if (online(entry) && entry.initial_session_id === agent.sessionId) return entry;
+    for (const entry of entries.values()) {
+      if (!online(entry) || entry.initial_session_id !== agent.sessionId) continue;
+      if (entry.last_session_id !== null && entry.last_session_id !== agent.sessionId) continue;
+      const pidInUseElsewhere = allAgents.some(
+        (other) => other.pid === entry.pid && (agent.pid !== null || other.sessionId !== agent.sessionId),
+      );
+      if (pidInUseElsewhere) continue;
+      return entry;
+    }
     return null;
   }
 
@@ -341,10 +357,11 @@ export function createClaudeChannelService({
       syncFastPoll(queuedIds);
       return;
     }
+    syncObservedSessions(currentAgents);
     let verifiedAgents: ClaudeAgentEntry[] | null = fresh ? currentAgents : null;
     for (const agent of currentAgents) {
       if (agent.status !== "idle") continue;
-      const entry = entryOf(agent);
+      const entry = entryOf(agent, currentAgents);
       if (!entry || !entry.waiters.length) continue;
       const next = store.messages.queued("claude", agent.sessionId)[0];
       if (!next) continue;
@@ -364,11 +381,15 @@ export function createClaudeChannelService({
           onError(new Error(`无法复核 Claude 会话状态：${verified}`));
           continue;
         }
+        syncObservedSessions(verified);
         verifiedAgents = verified;
       }
-      const liveAgent = verifiedAgents.find((a) => a.sessionId === agent.sessionId);
+      const liveAgent =
+        verifiedAgents.find(
+          (a) => a.sessionId === agent.sessionId && (agent.pid === null || a.pid === agent.pid),
+        ) ?? verifiedAgents.find((a) => a.sessionId === agent.sessionId);
       if (!liveAgent || liveAgent.status !== "idle") continue;
-      const liveEntry = entryOf(liveAgent);
+      const liveEntry = entryOf(liveAgent, verifiedAgents);
       if (!liveEntry || liveEntry.pid !== entry.pid || !liveEntry.waiters.length) continue;
       const ok = store.messages.transition({
         id: next.id,
@@ -427,7 +448,7 @@ export function createClaudeChannelService({
       if (disposed) return Promise.resolve([]);
       let entry = entries.get(input.pid);
       if (!entry) {
-        entry = { pid: input.pid, initial_session_id: input.session_id, version: input.version, registered_at: now(), last_seen: now(), waiters: [] };
+        entry = { pid: input.pid, initial_session_id: input.session_id, last_session_id: null, version: input.version, registered_at: now(), last_seen: now(), waiters: [] };
         entries.set(input.pid, entry);
       }
       entry.last_seen = now();
@@ -473,12 +494,15 @@ export function createClaudeChannelService({
       return { ok: true, message: changed ? "已确认" : "此前已确认" };
     },
     // 转发服务调用：被终端持有的 Claude 会话有在线 channel 时允许入队，否则拒绝并说明原因。
+    // 始终以实时进程视图核验，避免终端刚退出或 /clear 切走后仍命中短缓存误放行入队。
     async accept(sessionId: string): Promise<AcceptResult> {
-      const agents = await listAgents();
+      const agents = await listAgents({ fresh: true });
       if (typeof agents === "string")
         return { status: "rejected", reason: `无法确认会话状态：${agents}` };
-      const agent = agents.find((a) => a.sessionId === sessionId);
-      if (!agent || !entryOf(agent)) return { status: "rejected", reason: NOT_ENABLED };
+      syncObservedSessions(agents);
+      const matched = agents.filter((a) => a.sessionId === sessionId);
+      if (matched.length === 0 || !matched.some((a) => entryOf(a, agents)))
+        return { status: "rejected", reason: NOT_ENABLED };
       return { status: "queued" };
     },
     tick,

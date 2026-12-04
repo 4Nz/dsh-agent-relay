@@ -218,19 +218,18 @@ export function createClaudeAdapter(
   async function send(sessionId: string, text: string, visibleOnly = false): Promise<SendResult> {
     const file = await findFile(sessionId);
     if (!file) return { status: "rejected", reason: "会话不存在" };
-    let state = await runtimeOf(sessionId);
+    let state = await runtimeOf(sessionId, visibleOnly);
     // 被终端持有（忙碌或空闲）：不用 --resume 注入，也不必预先全量扫描历史记录，直接交给 channel 排队。
-    if (!state.error && state.held && options.channel)
-      return options.channel.accept(sessionId);
-    let refusal = refuse(state);
+    if (!state.error && state.held && options.channel) {
+      const accepted = await options.channel.accept(sessionId);
+      if (accepted.status === "queued" || visibleOnly) return accepted;
+      // 非 visibleOnly 场景：若 accept 实时刷新后确认终端已退出，回落到后台 --resume 路径，避免误报未启用 channel。
+      state = await runtimeOf(sessionId);
+      if (state.error || state.held) return accepted;
+    }
+    const refusal = refuse(state);
     if (refusal) return { status: "rejected", reason: refusal };
     if (visibleOnly) {
-      // 缓存可能滞后于刚刚重新打开的终端，先强制刷新一次再决定是否拒绝可见发送。
-      state = await runtimeOf(sessionId, true);
-      if (!state.error && state.held && options.channel)
-        return options.channel.accept(sessionId);
-      refusal = refuse(state);
-      if (refusal) return { status: "rejected", reason: refusal };
       return { status: "rejected", reason: "目标 Claude 未在终端中运行，请打开原会话并启用 channel；不使用后台 resume" };
     }
     // 仅后台 --resume 路径需要发送前扫描，取得文件身份与读至的字节偏移；之后轮询只读新增字节。

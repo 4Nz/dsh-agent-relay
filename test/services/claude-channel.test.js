@@ -401,3 +401,47 @@ test("/clear 切换会话发生在缓存窗口或异步进度核查期间时，�
   assert.deepEqual(await waiting, []);
   assert.equal(store.messages.get("stale-s1").status, "queued");
 });
+
+test("PID 10 /clear 切到 S2 后 PID 11 无 channel 打开 S1，不按 initial_session_id 错投给 PID 10 且 accept(S1) 拒绝", async (t) => {
+  const { channel, store, queue } = fixture(t, [
+    { pid: 10, sessionId: S2, status: "idle" },
+    { pid: 11, sessionId: S1, status: "idle" },
+  ]);
+  queue("for-s1", S1);
+  const poll1 = await channel.poll({ pid: 10, session_id: S1, version: null }, 40);
+  assert.deepEqual(poll1, [], "S1 的消息不得错投到已 /clear 切往 S2 的 PID 10");
+  assert.equal(store.messages.get("for-s1").status, "queued");
+  assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
+  assert.deepEqual(await channel.accept(S2), { status: "queued" });
+
+  queue("for-s2", S2);
+  const poll2 = await channel.poll({ pid: 10, session_id: S1, version: null }, 500);
+  assert.deepEqual(poll2.map((m) => m.msg_id), ["for-s2"]);
+  assert.equal(store.messages.get("for-s1").status, "queued");
+});
+
+test("终端在 listAgents 缓存窗口内退出时，accept 强制实时刷新并拒绝入队", async (t) => {
+  const { createClaudeAgentList } = await import("../../lib/adapters/claude/agents.js");
+  const dataDir = mkdtempSync(join(tmpdir(), "relay-channel-accept-fresh-"));
+  const store = openRelayStore({ dataDir });
+  const clock = { now: 1_000_000 };
+  let liveAgents = [{ pid: 10, sessionId: S1, status: "idle" }];
+  const listAgents = createClaudeAgentList(
+    async () => ({ code: 0, stdout: JSON.stringify(liveAgents), stderr: "", timedOut: false }),
+    5_000,
+    { cacheMs: 1_000, now: () => clock.now },
+  );
+  const channel = createClaudeChannelService({ store, listAgents, now: () => clock.now });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const p = channel.poll({ pid: 10, session_id: S1, version: null }, 40);
+  // 预热缓存（held=true），并确认在线时可入队
+  assert.deepEqual(await channel.accept(S1), { status: "queued" });
+  await p;
+  // 在 1 秒缓存有效期内终端退出
+  liveAgents = [];
+  assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
+});

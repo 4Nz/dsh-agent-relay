@@ -436,3 +436,35 @@ test("缓存命中 held=false 但启动 --resume 前会话已被终端持有时�
   assert.match(rejected.reason, /处理中/);
   assert.equal(printCalled, 0);
 });
+
+test("可见发送在终端刚退出且 listAgents 缓存未过期时，强制刷新并拒绝而不是返回 queued", async (t) => {
+  const { dir, file } = fixture(t);
+  writeFileSync(file, prompt("任务", 1) + reply("结果", 2));
+  let nowMs = 20_000;
+  let currentAgents = [{ pid: 77, sessionId: ID, status: "idle" }];
+  const run = async (args) => {
+    if (args[0] === "agents") {
+      return { code: 0, stdout: JSON.stringify(currentAgents), stderr: "", timedOut: false };
+    }
+    throw new Error("可见发送不应调用后台 claude -p");
+  };
+  const listAgents = createClaudeAgentList(run, 5_000, { cacheMs: 1_000, now: () => nowMs });
+  // 预热缓存为终端持有
+  assert.equal((await listAgents()).length, 1);
+  // 缓存窗口内终端退出
+  currentAgents = [];
+  let acceptCalls = 0;
+  const a = adapter(dir, run, {
+    listAgents,
+    channel: {
+      accept: async () => {
+        acceptCalls++;
+        return { status: "queued" };
+      },
+    },
+  });
+  const res = await a.sendMessage(ID, "仅可见发送", { visibleOnly: true });
+  assert.equal(res.status, "rejected");
+  assert.match(res.reason, /未在终端中运行/);
+  assert.equal(acceptCalls, 0);
+});
