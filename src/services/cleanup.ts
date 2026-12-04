@@ -27,18 +27,11 @@ export function cleanupBackgroundRecords(dataDir: string, cutoff: number): numbe
         const jobDir = join(agentDir, jobEntry.name);
         try {
           const state = JSON.parse(readFileSync(join(jobDir, "state.json"), "utf8")) as {
-            mode?: unknown;
             status?: unknown;
             finished_at?: unknown;
             updated_at?: unknown;
           };
-          const reclaimableDesktop = state.mode === "desktop" && state.status === "running";
-          if (
-            typeof state.status !== "string" ||
-            (!TERMINAL_JOB_STATUSES.has(state.status) && !reclaimableDesktop)
-          ) {
-            continue;
-          }
+          if (typeof state.status !== "string" || !TERMINAL_JOB_STATUSES.has(state.status)) continue;
           const timestamp =
             typeof state.finished_at === "number"
               ? state.finished_at

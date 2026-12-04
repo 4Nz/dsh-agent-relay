@@ -163,8 +163,8 @@ export function createCodexAdapter(
     if (options.connect) return options.connect();
     return connectCodexVisibleStarter({ ...options, ...hooks }) as Promise<CodexVisibleStarterClient>;
   };
-  async function writer(): Promise<CodexClient> {
-    if (disposed) throw new AdapterError("unavailable", "Codex Adapter 已停止");
+  function writer(): Promise<CodexClient> {
+    if (disposed) return Promise.reject(new AdapterError("unavailable", "Codex Adapter 已停止"));
     if (!writeConnection) {
       const attempt = options.connect
         ? options.connect()
@@ -181,6 +181,22 @@ export function createCodexAdapter(
       });
     }
     return writeConnection;
+  }
+  // 仅关闭本次失败操作实际使用的连接，且只在全局缓存仍指向同一实例时清空，防止误关并发新建的健康连接。
+  function dropBrokenWriter(
+    attempt: Promise<CodexClient> | undefined,
+    client: CodexClient | undefined,
+  ) {
+    if (attempt && writeConnection === attempt) {
+      writeConnection = undefined;
+    }
+    if (client) {
+      try {
+        client.close();
+      } catch {
+        /* 忽略重复关闭 */
+      }
+    }
   }
   async function writableState(
     client: CodexClient,
@@ -351,11 +367,13 @@ export function createCodexAdapter(
       } catch {
         throw new AdapterError("invalid_input", "工作目录不存在或不可访问");
       }
+      let daemonAttempt: Promise<CodexClient> | undefined;
       let daemonForQueue: CodexClient | undefined;
       if (delivery === "queue") {
         // 先确认本机 daemon 可达，避免建出空白会话后才发现无法入队。
         try {
-          daemonForQueue = await writer();
+          daemonAttempt = writer();
+          daemonForQueue = await daemonAttempt;
         } catch {
           return {
             status: "rejected",
@@ -554,9 +572,7 @@ export function createCodexAdapter(
           };
         } catch (error) {
           if (error instanceof CodexTransportError && !error.connectionAlive) {
-            const broken = writeConnection;
-            writeConnection = undefined;
-            void broken?.then((c) => c.close()).catch(() => {});
+            dropBrokenWriter(daemonAttempt, daemonForQueue);
           }
           const rejected =
             error instanceof CodexRpcError &&
@@ -584,11 +600,36 @@ export function createCodexAdapter(
         if (!turnId.trim()) bad();
         targetTurnId = turnId;
         await applyTitleOnce(starter, id);
+        const scheduleStarterCheck = () => {
+          if (closingStarter || disposed || !starter || starterMaxLifetimeMs <= 0) return;
+          clearStarterTimer();
+          starterLifetimeTimer = setTimeout(() => {
+            starterLifetimeTimer = undefined;
+            if (closingStarter || disposed || !starter) return;
+            const current = starter;
+            void (async () => {
+              try {
+                const thread = object(
+                  object(await current.request("thread/read", { threadId: id })).thread,
+                );
+                const statusType = string(object(thread.status).type);
+                if (statusType === "active") {
+                  // 首轮仍在执行中，不强制终止启动器进程，顺延复查直至空闲。
+                  scheduleStarterCheck();
+                  return;
+                }
+              } catch {
+                // 探活失败时按兜底释放启动器。
+              }
+              releaseStarter();
+            })();
+          }, starterMaxLifetimeMs);
+          starterLifetimeTimer.unref?.();
+        };
         if (completedTurns.has(turnId)) {
           releaseStarter();
-        } else if (starterMaxLifetimeMs > 0) {
-          starterLifetimeTimer = setTimeout(() => releaseStarter(), starterMaxLifetimeMs);
-          starterLifetimeTimer.unref?.();
+        } else {
+          scheduleStarterCheck();
         }
         return {
           status: "started",
@@ -628,8 +669,11 @@ export function createCodexAdapter(
         return { status: "rejected", reason: "此会话正在发送消息" };
       sending.add(sessionId);
       let starting = false;
+      let clientAttempt: Promise<CodexClient> | undefined;
+      let client: CodexClient | undefined;
       try {
-        const client = await writer();
+        clientAttempt = writer();
+        client = await clientAttempt;
         if (bound(sessionId)) {
           // 专用后台会话：沿用 turn/start，需先确认空闲可写。
           const reason = await writableState(client, sessionId);
@@ -659,9 +703,7 @@ export function createCodexAdapter(
         return { status: "sent", external_ref: queueId };
       } catch (error) {
         if (error instanceof CodexTransportError && !error.connectionAlive) {
-          const broken = writeConnection;
-          writeConnection = undefined;
-          void broken?.then((c) => c.close()).catch(() => {});
+          dropBrokenWriter(clientAttempt, client);
         }
         // 请求已经发出却缺少可靠回执（包括畸形响应），不能当作未发送。
         const rejected =

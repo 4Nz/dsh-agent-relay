@@ -876,21 +876,23 @@ test("后续加固：desktop 模式后台记录可回收、Codex 超时不漏连
   const { CodexTransportError } = await import("../../lib/adapters/codex/rpc.js");
   const { inspectJob } = await import("../../skills/codex-notify/start.mjs");
 
-  // 1. cleanupBackgroundRecords 清理超期的 mode=desktop running 记录；inspectJob 终态回写 state.json
+  // 1. cleanupBackgroundRecords 仅回收已确认终态记录，保留未确认终态的 desktop running 记录防止重复派发；
+  // inspectJob 观测到终态后回写 state.json，使其后续可按保留期安全回收。
   const dir = mkdtempSync(join(tmpdir(), "relay-followup-cleanup-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const nowMs = Date.UTC(2026, 11, 4, 12, 0, 0);
   const cutoff = nowMs - 30 * 86400000;
-  const oldDesktop = join(dir, "background-jobs", "codex", "desktop-old");
-  const freshDesktop = join(dir, "background-jobs", "agy", "desktop-fresh");
+  const oldDesktopRunning = join(dir, "background-jobs", "codex", "desktop-running-old");
+  const oldDesktopCompleted = join(dir, "background-jobs", "codex", "desktop-completed-old");
   const oldCliRunning = join(dir, "background-jobs", "claude", "cli-running-old");
-  for (const d of [oldDesktop, freshDesktop, oldCliRunning]) mkdirSync(d, { recursive: true });
-  writeFileSync(join(oldDesktop, "state.json"), JSON.stringify({ mode: "desktop", status: "running", updated_at: cutoff - 1000 }));
-  writeFileSync(join(freshDesktop, "state.json"), JSON.stringify({ mode: "desktop", status: "running", updated_at: cutoff + 60_000 }));
+  for (const d of [oldDesktopRunning, oldDesktopCompleted, oldCliRunning]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(oldDesktopRunning, "state.json"), JSON.stringify({ mode: "desktop", status: "running", updated_at: cutoff - 1000 }));
+  writeFileSync(join(oldDesktopRunning, "launch.lock"), "");
+  writeFileSync(join(oldDesktopCompleted, "state.json"), JSON.stringify({ mode: "desktop", status: "completed", finished_at: cutoff - 1000, updated_at: cutoff - 1000 }));
   writeFileSync(join(oldCliRunning, "state.json"), JSON.stringify({ mode: "cli", status: "running", updated_at: cutoff - 1000 }));
   assert.equal(cleanupBackgroundRecords(dir, cutoff), 1);
-  assert.equal(existsSync(oldDesktop), false, "超期 desktop running 记录应被回收");
-  assert.equal(existsSync(freshDesktop), true, "窗口内 desktop 记录保留");
+  assert.equal(existsSync(oldDesktopCompleted), false, "超期已确认终态的 desktop 记录应被回收");
+  assert.equal(existsSync(oldDesktopRunning), true, "未确认终态的 desktop running 记录与 launch.lock 必须保留");
   assert.equal(existsSync(oldCliRunning), true, "CLI running 记录仍按原规则保留");
 
   // inspectJob 观测到 desktop completed 后回写 state.json
@@ -922,58 +924,86 @@ test("后续加固：desktop 模式后台记录可回收、Codex 超时不漏连
   assert.equal(persisted.status, "completed");
   assert.equal(typeof persisted.finished_at, "number");
 
-  // 3. Codex 单请求超时（connectionAlive=true）复用共享连接不泄漏；真正断开（connectionAlive=false）关闭并重连
+  // 2. Codex 单请求超时（connectionAlive=true）复用共享连接不泄漏；旧连接报错绝不误关并发新建的健康连接
   const storeDir = mkdtempSync(join(tmpdir(), "relay-followup-codex-"));
   const store = openRelayStore({ dataDir: storeDir });
   t.after(() => {
     store.close();
     rmSync(storeDir, { recursive: true, force: true });
   });
-  let connectCount = 0;
-  let closeCount = 0;
-  let mode = "timeout";
+  const conns = [];
+  let releaseDelayedFail;
+  const delayedFailGate = new Promise((r) => (releaseDelayedFail = r));
+  let firstSendMode = "timeout";
   const codex = createCodexAdapter({
     bindings: store.codexSessions,
     connect: async () => {
-      connectCount++;
-      return {
+      const id = conns.length + 1;
+      const conn = {
+        id,
+        closed: 0,
         transport: "daemon",
-        async request() {
-          if (mode === "timeout") throw new CodexTransportError("Codex 请求超时", true, true);
-          if (mode === "broken") throw new CodexTransportError("Codex 连接已断开", true, false);
-          return { queuedSubmission: { id: "q-ok" } };
+        async request(_method, params) {
+          if (id === 1 && firstSendMode === "timeout") {
+            throw new CodexTransportError("Codex 请求超时", true, true);
+          }
+          if (id === 1 && params.input?.[0]?.text === "延迟报错旧请求") {
+            await delayedFailGate;
+            throw new CodexTransportError("旧连接延迟报错", true, false);
+          }
+          if (id === 1 && params.input?.[0]?.text === "立即断开旧连接") {
+            throw new CodexTransportError("旧连接断开", true, false);
+          }
+          return { queuedSubmission: { id: `q-${id}` } };
         },
         close() {
-          closeCount++;
+          this.closed++;
         },
       };
+      conns.push(conn);
+      return conn;
     },
   });
+  // 单请求超时（connectionAlive=true）不丢弃连接
   assert.equal((await codex.sendMessage(SESSION_A, "第一次超时")).status, "unknown");
-  mode = "ok";
+  firstSendMode = "ok";
   assert.equal((await codex.sendMessage(SESSION_A, "复用连接")).status, "sent");
-  assert.equal(connectCount, 1, "单请求超时不应丢弃仍存活的共享连接");
-  mode = "broken";
-  assert.equal((await codex.sendMessage(SESSION_A, "连接断开")).status, "unknown");
-  await new Promise((r) => setImmediate(r));
-  assert.equal(closeCount, 1, "底层断开应显式关闭并释放旧连接");
-  mode = "ok";
-  assert.equal((await codex.sendMessage(SESSION_A, "重新建连")).status, "sent");
-  assert.equal(connectCount, 2);
+  assert.equal(conns.length, 1, "单请求超时不应丢弃仍存活的共享连接");
+  // 复现并发换连：请求 A 挂在旧连接 conn1 上，请求 B 在 conn1 断开并触发重连 conn2 后，A 才抛出旧连接错误
+  const delayedOld = codex.sendMessage(SESSION_A, "延迟报错旧请求");
+  const triggerReconnect = codex.sendMessage(SESSION_B, "立即断开旧连接");
+  assert.equal((await triggerReconnect).status, "unknown");
+  assert.equal(conns[0].closed, 1);
+  // 新请求建立健康新连接 conn2
+  assert.equal((await codex.sendMessage(SESSION_B, "健康新连接请求1")).status, "sent");
+  assert.equal(conns.length, 2);
+  assert.equal(conns[1].closed, 0);
+  // 此时旧连接上的延迟请求抛错，不得关闭 conn2 或清空 writeConnection
+  releaseDelayedFail();
+  assert.equal((await delayedOld).status, "unknown");
+  assert.equal(conns[1].closed, 0, "旧连接错误绝不能关闭并发新建的健康连接");
+  assert.equal((await codex.sendMessage(SESSION_B, "健康新连接请求2")).status, "sent");
+  assert.equal(conns.length, 2, "后续请求应继续复用健康新连接 conn2");
   await codex.dispose();
 
-  // 4. Codex delivery="auto" starter 丢失完成事件时由 starterMaxLifetimeMs 自动释放
+  // 3. Codex delivery="auto" starter：到期先 thread/read 核对状态，仍在 active 时不杀进程，转 idle 后安全释放
   let starterClosed = false;
+  let threadStatus = "active";
+  let readCalls = 0;
   const workDir = mkdtempSync(join(tmpdir(), "relay-followup-starter-"));
   t.after(() => rmSync(workDir, { recursive: true, force: true }));
   const codexStarter = createCodexAdapter({
     bindings: store.codexSessions,
-    starterMaxLifetimeMs: 40,
+    starterMaxLifetimeMs: 35,
     connectVisibleStarter: async (hooks) => ({
       transport: "stdio",
       async request(method) {
         if (method === "thread/start") return { thread: { id: SESSION_B, status: { type: "idle" } } };
-        if (method === "turn/start") return { turn: { id: "turn-stuck" } };
+        if (method === "turn/start") return { turn: { id: "turn-long" } };
+        if (method === "thread/read") {
+          readCalls++;
+          return { thread: { id: SESSION_B, status: { type: threadStatus } } };
+        }
         return {};
       },
       close() {
@@ -982,13 +1012,16 @@ test("后续加固：desktop 模式后台记录可回收、Codex 超时不漏连
       },
     }),
   });
-  const started = await codexStarter.startVisibleSession({ cwd: workDir, content: "不回报完成的任务", delivery: "auto" });
+  const started = await codexStarter.startVisibleSession({ cwd: workDir, content: "长耗时首轮任务", delivery: "auto" });
   assert.equal(started.status, "started");
-  assert.equal(starterClosed, false);
-  await new Promise((r) => setTimeout(r, 90));
-  assert.equal(starterClosed, true, "超过 starterMaxLifetimeMs 后必须自动退出释放 active writer 锁");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(readCalls >= 1, "到期应通过 thread/read 核对轮次状态");
+  assert.equal(starterClosed, false, "首轮仍为 active 时不得强行终止启动器");
+  threadStatus = "idle";
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(starterClosed, true, "核对到轮次变为 idle 后应立即释放启动器");
 
-  // 5. deleteSubscription 将 delivering/unknown 批次收敛为 unknown_attention
+  // 4. deleteSubscription 将 delivering/unknown 批次收敛为 unknown_attention
   const route = store.bridge.ensure("claude", SESSION_A, "dsh-1");
   const subUnk = store.subscriptions.create({
     id: "sub-unk",
