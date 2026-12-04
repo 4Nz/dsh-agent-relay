@@ -55,6 +55,7 @@ interface Waiter {
 }
 interface Entry extends ChannelRegistration {
   last_session_id: string | null;
+  fallback_pid: number | null;
   waiters: Waiter[];
 }
 
@@ -238,17 +239,24 @@ export function createClaudeChannelService({
       if (entry) entry.last_session_id = agent.sessionId;
     }
   }
-  // Claude 进程与在线登记的对应：先按 pid；仅当登记 PID 未在实时列表被其它进程/会话占用且未切离初始会话时，再按启动会话 ID 兜底。
+  // Claude 进程与在线登记的对应：先按 pid；仅当登记 PID 从未按精确 PID 命中过且未在实时列表被占用时，再按启动会话 ID 兜底并绑定该兜底 PID。
   function entryOf(agent: ClaudeAgentEntry, allAgents: readonly ClaudeAgentEntry[]): Entry | null {
     const byPid = agent.pid !== null ? entries.get(agent.pid) : undefined;
     if (byPid && online(byPid)) return byPid;
     for (const entry of entries.values()) {
       if (!online(entry) || entry.initial_session_id !== agent.sessionId) continue;
+      // 已通过精确 PID 观测过的登记（说明该环境 claude agents 汇报的就是登记 PID），
+      // 原进程退出后绝不得回退匹配给新打开同一会话的其它 PID。
+      if (agent.pid !== null && entry.last_session_id !== null) continue;
       if (entry.last_session_id !== null && entry.last_session_id !== agent.sessionId) continue;
+      if (agent.pid !== null && entry.fallback_pid !== null && entry.fallback_pid !== agent.pid) continue;
       const pidInUseElsewhere = allAgents.some(
         (other) => other.pid === entry.pid && (agent.pid !== null || other.sessionId !== agent.sessionId),
       );
       if (pidInUseElsewhere) continue;
+      if (agent.pid !== null && entry.fallback_pid === null) {
+        entry.fallback_pid = agent.pid;
+      }
       return entry;
     }
     return null;
@@ -444,25 +452,38 @@ export function createClaudeChannelService({
     poll(
       input: { pid: number; session_id: string | null; version: string | null },
       waitMs = 25_000,
+      signal?: AbortSignal,
     ): Promise<ChannelPush[]> {
-      if (disposed) return Promise.resolve([]);
+      if (disposed || signal?.aborted) return Promise.resolve([]);
       let entry = entries.get(input.pid);
       if (!entry) {
-        entry = { pid: input.pid, initial_session_id: input.session_id, last_session_id: null, version: input.version, registered_at: now(), last_seen: now(), waiters: [] };
+        entry = { pid: input.pid, initial_session_id: input.session_id, last_session_id: null, fallback_pid: null, version: input.version, registered_at: now(), last_seen: now(), waiters: [] };
         entries.set(input.pid, entry);
       }
       entry.last_seen = now();
       entry.version = input.version;
       const target = entry;
       const result = new Promise<ChannelPush[]>((resolve) => {
+        const onAbort = () => {
+          const idx = target.waiters.indexOf(waiter);
+          if (idx >= 0) target.waiters.splice(idx, 1);
+          clearTimeout(waiter.timer);
+          if (target.waiters.length === 0) target.last_seen = 0;
+          resolve([]);
+        };
         const waiter: Waiter = {
-          resolve,
+          resolve: (messages) => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(messages);
+          },
           timer: setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
             target.waiters = target.waiters.filter((w) => w !== waiter);
             target.last_seen = now();
             resolve([]);
           }, waitMs),
         };
+        signal?.addEventListener("abort", onAbort, { once: true });
         target.waiters.push(waiter);
       });
       void tick();

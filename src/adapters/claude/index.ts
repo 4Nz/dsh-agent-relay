@@ -421,7 +421,11 @@ export function createClaudeAdapter(
         has_more: remaining.length > entries.length,
       };
     },
-    async snapshot(sessionId, baseline = null): Promise<Snapshot> {
+    async snapshot(
+      sessionId,
+      baseline = null,
+      snapshotOptions?: { incremental?: boolean; fresh?: boolean },
+    ): Promise<Snapshot> {
       checkId(sessionId);
       const file = await findFile(sessionId);
       if (!file)
@@ -440,7 +444,7 @@ export function createClaudeAdapter(
         };
       const [transcript, state] = await Promise.all([
         readTranscript(file),
-        runtimeOf(sessionId),
+        runtimeOf(sessionId, snapshotOptions?.fresh === true),
       ]);
       // 仍在处理时不判定结束，避免把工具调用间隙的 end_turn 当成完成。
       const finished =

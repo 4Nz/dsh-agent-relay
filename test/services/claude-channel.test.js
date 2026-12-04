@@ -445,3 +445,31 @@ test("终端在 listAgents 缓存窗口内退出时，accept 强制实时刷新�
   liveAgents = [];
   assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
 });
+
+test("原终端 PID 10 退出后，新 PID 11 无 channel 打开同一会话时，不回退匹配到旧 PID 且不错投为 sent", async (t) => {
+  const { channel, store, state, queue } = fixture(t, [{ pid: 10, sessionId: S1, status: "idle" }]);
+  const firstPoll = channel.poll({ pid: 10, session_id: S1, version: null }, 40);
+  // 首次在线时 PID 10 已被实时观测
+  assert.deepEqual(await channel.accept(S1), { status: "queued" });
+  await firstPoll;
+
+  // 原终端 PID 10 退出，另一终端 PID 11 未启用 channel 打开同一会话 S1
+  state.agents = [{ pid: 11, sessionId: S1, status: "idle" }];
+  assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
+
+  queue("for-new-pid", S1);
+  // 即使旧 PID 10 的残留长轮询仍在等待，也不得把 S1 的消息错投给 PID 10 并记为 sent
+  const stalePoll = await channel.poll({ pid: 10, session_id: S1, version: null }, 40);
+  assert.deepEqual(stalePoll, []);
+  assert.equal(store.messages.get("for-new-pid").status, "queued");
+});
+
+test("长轮询客户端断开（AbortSignal 触发）时立即摘除等待者并置为离线", async (t) => {
+  const { channel } = fixture(t, [{ pid: 10, sessionId: S1, status: "idle" }]);
+  const ac = new AbortController();
+  const pending = channel.poll({ pid: 10, session_id: S1, version: null }, 5_000, ac.signal);
+  assert.deepEqual(await channel.accept(S1), { status: "queued" });
+  ac.abort();
+  assert.deepEqual(await pending, []);
+  assert.deepEqual(await channel.accept(S1), { status: "rejected", reason: NOT_ENABLED });
+});

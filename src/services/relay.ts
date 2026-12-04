@@ -624,7 +624,11 @@ export function createRelayService({
                 };
               else {
                 try {
-                  const snapshot = await adapter.snapshot(external);
+                  const snapshot = await adapter.snapshot(
+                    external,
+                    null,
+                    args.visible_only === true ? { fresh: true } : undefined,
+                  );
                   if (snapshot.closed) {
                     if (bridge) {
                       await bridge.closeSession(selected, external);

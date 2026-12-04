@@ -749,3 +749,63 @@ test('导航状态接口只核对指定的原接收会话，不创建或替换�
  assert.equal((await relay.call('dsh_session_status',{})).ok,false);
  assert.equal(store.bridge.routes().length,0);
 });
+
+test("可见转发经 Relay 入口发送时强制刷新 Claude 快照，刚启动终端不因 1 秒旧缓存误拒", async (t) => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { createClaudeAdapter } = await import("../../lib/adapters/claude/index.js");
+  const { createClaudeAgentList } = await import("../../lib/adapters/claude/agents.js");
+  const { createClaudeChannelService } = await import("../../lib/services/claude-channel.js");
+  const dir = mkdtempSync(join(tmpdir(), "relay-visible-fresh-"));
+  const projectsDir = join(dir, "projects");
+  const projDir = join(projectsDir, "p1");
+  mkdirSync(projDir, { recursive: true });
+  const SID = "11111111-2222-3333-4444-555555555555";
+  writeFileSync(
+    join(projDir, `${SID}.jsonl`),
+    JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-04-01T00:00:01Z", cwd: dir, message: { role: "user", content: "hi" } }) + "\n" +
+    JSON.stringify({ type: "assistant", uuid: "a1", timestamp: "2026-04-01T00:00:02Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] } }) + "\n",
+  );
+  const store = openRelayStore({ dataDir: join(dir, "data") });
+  let nowMs = 100_000;
+  let liveAgents = [];
+  const listAgents = createClaudeAgentList(
+    async () => ({ code: 0, stdout: JSON.stringify(liveAgents), stderr: "", timedOut: false }),
+    5_000,
+    { cacheMs: 1_000, now: () => nowMs },
+  );
+  const channel = createClaudeChannelService({ store, listAgents, now: () => nowMs });
+  const claudeAdapter = createClaudeAdapter({ projectsDir, listAgents, channel });
+  const adapters = createAdapterRegistry([claudeAdapter]);
+  const subscriptions = createSubscriptionService({ store, adapters });
+  const relay = createRelayService({
+    store,
+    adapters,
+    subscriptions,
+    notifications: { drain: async () => {} },
+    checks: { runNow: async () => ({}) },
+    dshSessions: { list: async () => [] },
+    skillInstall: { status: async () => ({}), install: async () => ({}), uninstall: async () => ({}) },
+  });
+  t.after(() => {
+    channel.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 预热缓存为终端离线（held=false）
+  assert.deepEqual(await listAgents(), []);
+  // 1 秒缓存有效期内终端启动并登记 channel
+  liveAgents = [{ pid: 10, sessionId: SID, status: "idle" }];
+  const poll = channel.poll({ pid: 10, session_id: SID, version: "0.3.2" }, 50);
+
+  const res = await relay.call("send", {
+    agent: "claude",
+    external_session_id: SID,
+    content: "刚上线立即转发",
+    request_id: "visible-fresh-1",
+    visible_only: true,
+  });
+  await poll;
+  assert.equal(res.ok, true);
+  assert.equal(res.value.message.status, "queued");
+});
